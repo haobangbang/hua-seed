@@ -1,0 +1,19 @@
+{
+  "mode": "restricted",
+  "allow": [
+    "search_memory",
+    "remember",
+    "board_list",
+    "find_surf",
+    "read_file",
+    "list_dir",
+    "read_web"
+  ],
+  "deny": [],
+  "allow_do": [
+    "read",
+    "surf"
+  ],
+  "cmd_needs_ok": true,
+  "_note": "四档运行模式：normal / read_only / restricted / paused（只降能力，不放权）。复制为 data/restrict.json 使用。"
+}

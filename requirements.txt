@@ -1,0 +1,6 @@
+# hua-seed 核心运行仅依赖 Python 3.9+ 标准库！
+# 可选增强（按需取消注释）：
+# PyYAML>=6.0        # 读取 config.yaml / persona.yaml（未安装时会使用内置简化解析或默认配置）
+# numpy>=1.24        # extras/embed_m3.py 本地向量检索
+# onnxruntime>=1.16  # extras/embed_m3.py 本地向量检索
+# tokenizers>=0.15   # extras/embed_m3.py 本地向量检索

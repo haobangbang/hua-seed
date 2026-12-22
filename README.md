@@ -1,0 +1,114 @@
+# hua-seed（花种）· 本地 AI 伙伴空心骨架
+
+`hua-seed` 是一个**只保留空壳与工程护栏**的本地 AI 伙伴种子：
+有记忆、会思考、会主动开口、会轻量冲浪，但默认克制、可审计、可替换。
+它不是一个聊天壳，也不是一只没有边界的自动代理——先有规矩，再长出性格。
+
+## 核心卖点：4 道工程护栏
+
+1. **事实核查防吹牛**：`core/factcheck.py` 在出口核对凭据、日期、写盘、开工、提醒与链接；
+   没查过的链接、没成功的写盘、没真正安排上的提醒会追加更正，而不是糊弄过去。
+2. **只降不升的权限闸 + 防 SSRF**：`core/restrict.py` 四档模式（`normal` / `read_only` /
+   `restricted` / `paused`）坏配置默认收紧；`core/netguard.py` 校验协议、DNS、私网、重定向，
+   每跳重验并钉住已校验地址。
+3. **记忆分域防串味**：`core/memdomain.py` + `companion/memory.py` 自动把工程运维日志归档到
+   `system_events.jsonl`，关系记忆不会被代码评审、工单噪声污染；检索默认排除 `system` 域。
+4. **原子写 + 沙箱测试 + 静默体检**：`core/state_io.py` 文件锁/临时文件替换、SQLite WAL；
+   `XH_MEM_SANDBOX=1` 把记忆库重定向到沙箱；`companion/health.py` 一次检查配置、WAL、
+   核心模块、运行模式、预算和任务积压，坏了自己先知道。
+
+## 5 分钟启动
+
+要求：Python 3.9+。核心运行只用标准库；`PyYAML` 是可选增强。
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+
+cp .env.example .env                 # 填入 OpenAI-compatible 服务密钥（chat/think/surf 需要）
+cp config.example.yaml config.yaml   # 按需修改称呼、路径、预算
+cp persona.example.yaml persona.yaml # 按需写你想要的伙伴人格
+cp restrict.example.json data/restrict.json
+
+# 本地命令无需模型密钥：
+python3 app.py health
+python3 app.py remember "用户喜欢简洁直接的表达" --kind preference
+python3 app.py search "简洁"
+python3 app.py remind --at "20:00" --text "休息一下"
+python3 app.py remind --list
+python3 app.py find_surf --keyword "agent"
+
+# 需要 LLM_API_KEY / 兼容接口的模型：
+python3 app.py chat "你好，先介绍一下你自己"
+python3 app.py think
+python3 app.py surf
+```
+
+没有 `.env` 时，`remember`、`search`、`health`、`remind`、`find_surf`、`proactive`
+仍可完整运行；`chat` / `think` / `surf` 会明确提示缺模型配置。
+所有真实配置、密钥、数据库、笔记与队列都在 `data/` 或 `.env`，已被 `.gitignore` 忽略。
+
+## 它现在会什么
+
+- `companion/memory.py`：SQLite WAL 记忆库，自动分域，关键词 + 2-gram 检索；
+- `companion/thinker.py`：读最近对话与当天冲浪笔记，生成 0–2 条值得主动说的念头；
+- `companion/proactive.py`：安静时段、每日上限、冷却间隔；系统域念头过滤并留痕；
+- `companion/surf.py`：轻量 HTTP（`core.netguard.fetch`）抓 GitHub Trending，每次选 1 个仓库，
+  README 多路径回退清洗（约 3000–4000 字）+ 外部资料防注入包装；`find_surf` 只读检索；
+  GitHub 每天最多 1 次，笔记带真实 URL，**不写入 inbox**；
+- `companion/guardian.py`：SQLite 任务调度（`remind` / `think` / `surf`），失败记
+  `failed` / `last_fail`，不会静默标完成；通知统一走 `core/adapters/notifier.py`；
+- `companion/health.py`：通用体检，不绑任何特定宿主或通讯插件。
+
+**刻意没做**：没有 shell 自动执行、没有浏览器自动化、没有内置任何即时通讯私有协议、
+没有默认联网或自动写入真实记忆的后台进程。你需要时自己接适配器。
+
+## 命令一览
+
+| 命令 | 用途 | 是否需要模型密钥 |
+|---|---|---|
+| `app.py chat "..."` | 记忆检索 + 受权限保护的冲浪检索 + 事实核查后的对话 | 是 |
+| `app.py remember "..." [--kind --importance]` | 写入记忆（自动分域） | 否 |
+| `app.py search "..."` | 检索关系记忆 | 否 |
+| `app.py find_surf [--date --keyword]` | 只读查冲浪笔记/链接 | 否 |
+| `app.py think` | 生成自主念头 | 是 |
+| `app.py proactive` | 按门槛投递一条念头到 notifier | 否 |
+| `app.py surf` | GitHub Trending 轻量冲浪（每日一次） | 是 |
+| `app.py remind --at ... --text ...` / `--list` / `--cancel ID` | 本地提醒任务 | 否 |
+| `app.py health [--json]` | 通用健康检查 | 否 |
+
+## 目录
+
+```text
+app.py                 极简入口
+core/                  配置、模型出口、状态原子写、沙箱、网络校验、权限闸、事实核查、分域
+core/adapters/         通知适配器（默认 CLI + data/outbox.jsonl，可配 webhook）
+companion/             记忆、思考、主动发言、冲浪、调度、体检与轻量看板等
+extras/                可选向量检索扩展（需要额外依赖）
+scripts/privacy_scan.py 发布前密钥/隐私扫描硬门禁
+tests/                 全隔离沙箱单测
+data/                  运行时私有数据（不入库，仅保留 .gitkeep）
+```
+
+`data/` 是私有区：记忆、对话、冲浪笔记、提醒队列、outbox 都在这里。发布或分享前请运行：
+
+```bash
+python3 scripts/privacy_scan.py
+```
+
+本地可创建被 `.gitignore` 忽略的 `.privacy_blocklist`（每行一个私有专名或业务词），
+扫描器会一并检查；**不要把私有词表提交进仓库**。
+
+## 协议
+
+本项目采用 **MIT + NO CLAUDE License（`MITNC-1.0` / `LicenseRef-MITNC-1.0`）**，
+版权署名：`2026 Chaixiansheng`。
+
+这是一份 **Source-available** 许可：源代码可查看、学习与非 Claude 场景下复用，
+但包含 NO CLAUDE 限制，**不是 OSI 意义上的无限制开源许可**。完整条款以根目录
+[`LICENSE`](LICENSE) 为准；使用、分发或二次开发前请先阅读它。
+
+---
+
+*它是一颗种子，不是成品。先让它守规矩，再让它慢慢长成你的伙伴。*
