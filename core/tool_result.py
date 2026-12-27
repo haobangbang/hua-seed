@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""统一工具结构化结果契约。
+"""Unified structured tool result contract.
 
-让业务执行器在可靠提交点生产唯一一份结构化结果：
-日志（tools.jsonl）、对话 trace、核对（factcheck）以及给模型的展示文字全部从它派生，
-不再对同一次调用反复用展示文本猜测状态。
+Produces a single authoritative receipt at the commit point of each tool call:
+logs, conversation trace, fact-checking, and model-facing display text all derive
+from this object rather than re-parsing truncated display strings.
 """
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ VALID_OUTCOMES = frozenset({"ok", "denied", "invalid_args", "failed", "unknown"}
 
 @dataclass(frozen=True)
 class ToolResult:
-    """单次工具调用的结构化结果。"""
+    """Structured outcome of a single tool invocation."""
     tool: str
     operation: str
     outcome: str
@@ -27,10 +27,10 @@ class ToolResult:
 
     def __post_init__(self):
         if self.outcome not in VALID_OUTCOMES:
-            raise ValueError(f"非法 outcome: {self.outcome!r}，只允许 {sorted(VALID_OUTCOMES)}")
+            raise ValueError(f"Invalid outcome: {self.outcome!r}; allowed: {sorted(VALID_OUTCOMES)}")
 
     def to_trace_fields(self) -> Dict[str, Any]:
-        """导出可合入 trace 条目的结构化字段。"""
+        """Export structured fields to merge into a trace record."""
         out: Dict[str, Any] = {
             "status": self.outcome,
             "operation": self.operation,

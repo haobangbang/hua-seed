@@ -1,1 +1,1 @@
-"""hua-seed 外部通道适配器（通知/消息投递抽象）。"""
+"""hua-seed notification and integration adapters."""

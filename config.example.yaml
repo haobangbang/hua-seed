@@ -1,31 +1,31 @@
-# hua-seed（花种）配置文件示例
-# 复制为 config.yaml 并按需修改；不创建 config.yaml 也会自动使用这里的默认值。
+# hua-seed configuration example
+# Copy to config.yaml and customize as needed; defaults below are used if absent.
 
-agent_name: "花种"
-user_name: "你"
+agent_name: "HuaSeed"
+user_name: "User"
 
 paths:
   data_dir: "data"
-  notes_dir: "data/notes"       # AI 自己的读写沙盒目录（restricted 模式下唯一允许写入的目录）
-  books_dir: "data/books"       # 只读参考资料目录
-  surf_dir: "data/surf"         # 冲浪笔记目录
-  journal_dir: "data/journal"   # 日记与回顾目录
+  notes_dir: "data/notes"       # Writable sandbox directory for the agent (only writable dir in restricted mode)
+  books_dir: "data/books"       # Read-only reference directory
+  surf_dir: "data/surf"         # Web surfing notes directory
+  journal_dir: "data/journal"   # Daily journal & reflection directory
 
 proactive:
-  quiet_hours: [23, 8]          # 安静时段 [开始小时, 结束小时)，不主动打扰
-  day_max: 3                    # 每天最多主动开口次数
-  min_gap_seconds: 10800        # 两次主动发言最小间隔（秒）
-  max_age_seconds: 2700         # 念头有效期（秒）
+  quiet_hours: [23, 8]          # Quiet hours [start_hour, end_hour): no proactive messages
+  day_max: 3                    # Max proactive messages per day
+  min_gap_seconds: 10800        # Minimum cooldown between proactive messages (seconds)
+  max_age_seconds: 2700         # Max age for pending thoughts (seconds)
 
 budget:
-  daily_token_limit: 500000     # 每日 Token 预算上限（超额进入安静模式）
+  daily_token_limit: 500000     # Daily token budget (enters quiet mode once exceeded)
 
 network:
-  # 默认严格关闭 fake-ip 段放行，仅在使用 Clash/Mihomo 等 fake-ip 代理时按需开启
+  # Strict by default; enable only if your host uses a fake-ip proxy (e.g. Clash/Mihomo)
   allow_fake_ip_range: false
   max_redirects: 3
 
 notifier:
-  # 默认通道：cli（控制台打印 + 写入 data/outbox.jsonl）；可扩展 webhook
+  # Default channel: cli (stdout + data/outbox.jsonl); optional webhook
   mode: "cli"
   webhook_url: ""

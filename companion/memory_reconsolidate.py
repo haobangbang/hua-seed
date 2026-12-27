@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
-"""周度记忆再巩固（借鉴 REALM + TRUSTMEM）。
+"""Weekly zero-token memory reconsolidation (inspired by REALM + TRUSTMEM).
 
-职责（全程单事务 + WAL + 零云端 Token 消耗）：
-1. 冷碎片自动归档（不硬删、可回溯）：
-   - 仅针对满 N 天（默认 30 天）、importance <= 2、非 core 层、非偏好/人物/承诺/规则/项目/日记类、
-     且 recall_stats 累计零召回的碎片记忆；
-   - 命中关系/承诺/健康/家人等保护词的一律不动；
-   - 整行迁入 memories_archived，每次上限 weekly_cap 条，随时可 restore_archived(id) 原样恢复。
-2. 同类近重复合并（保留时间跨度与召回计数）：
-   - 仅在同 kind、同 domain 的活跃记忆间比较字符 2-gram Dice 相似度（默认 >= 0.55）；
-   - 跳过 conflicts 表中 open 状态的矛盾对，且绝不把两条 core 记忆互吞；
-   - 展平链式合并（A->B->C），在主条目 tags 维护 span:YYYY-MM-DD~YYYY-MM-DD 并累加 recall_stats。
+Single-transaction WAL maintenance:
+1. Reversible cold-fragment archival:
+   - Targets fragments older than `days` (default 30), `importance <= 2`, non-`core`,
+     zero recall count, and not containing any protected keyword;
+   - Moves rows into `memories_archived` (capped at `weekly_cap`), restorable via `restore_archived(id)`.
+2. Near-duplicate consolidation:
+   - Compares active memories within the same `kind` and `domain` via 2-gram Dice (>= `min_sim`);
+   - Skips `open` conflict pairs and never auto-merges two `core` memories;
+   - Flattens chained merges (`A -> B -> C`), maintains `span:YYYY-MM-DD~YYYY-MM-DD` tags,
+     and accumulates `recall_stats`.
 """
 from __future__ import annotations
 
@@ -34,6 +34,7 @@ PROTECTED_WORDS = (
     "答应", "约定", "承诺", "生日", "规矩", "口令", "密码", "提醒", "别忘",
     "记得", "喜欢", "不喜欢", "爱吃", "不吃", "忌口", "过敏", "吃药", "医院", "手术",
     "名字", "项目", "合同", "妈", "爸", "老婆", "孩子", "猫", "狗",
+    "promise", "birthday", "allergy", "medication", "hospital", "password", "family",
 )
 
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}")
@@ -120,7 +121,7 @@ def reconsolidate(
     min_sim: float = 0.55,
     weekly_cap: int = 30,
 ) -> Dict[str, Any]:
-    """执行一次周度记忆再巩固，返回结构化统计结果。"""
+    """Run one weekly memory reconsolidation pass and return structured stats."""
     now = now_dt or datetime.now(CST)
     if now.tzinfo is None:
         now = now.replace(tzinfo=CST)
@@ -174,7 +175,8 @@ def reconsolidate(
             cold_candidates: List[Dict[str, Any]] = []
             for r in rows:
                 txt = str(r["text"] or "").strip()
-                if any(w in txt for w in PROTECTED_WORDS):
+                low = txt.lower()
+                if any(w in low for w in PROTECTED_WORDS):
                     continue
                 cold_candidates.append(dict(r))
                 if len(cold_candidates) >= max(1, int(weekly_cap)):
@@ -321,7 +323,7 @@ def reconsolidate(
 
 
 def restore_archived(mid: int, db_path: Optional[Path] = None) -> bool:
-    """将一条归档记忆从 memories_archived 原样恢复回 memories。"""
+    """Restore an archived memory row from `memories_archived` back into `memories`."""
     conn = _open_db(db_path, readonly=False)
     try:
         _ensure_aux_tables(conn)
@@ -355,22 +357,22 @@ def restore_archived(mid: int, db_path: Optional[Path] = None) -> bool:
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description="hua-seed 周度记忆再巩固")
-    ap.add_argument("--apply", action="store_true", help="真正落盘（默认只读 dry-run 预览）")
-    ap.add_argument("--days", type=int, default=30, help="冷碎片归档天数阈值")
-    ap.add_argument("--restore", type=int, default=0, help="恢复指定 ID 的归档记忆")
+    ap = argparse.ArgumentParser(description="hua-seed weekly memory reconsolidation")
+    ap.add_argument("--apply", action="store_true", help="Commit changes (default is read-only dry-run)")
+    ap.add_argument("--days", type=int, default=30, help="Cold-fragment age threshold in days")
+    ap.add_argument("--restore", type=int, default=0, help="Restore an archived memory by ID")
     a = ap.parse_args(argv)
     if a.restore:
         ok = restore_archived(a.restore)
-        print(f"恢复 #{a.restore}：{'成功' if ok else '未找到'}")
+        print(f"Restore #{a.restore}: {'ok' if ok else 'not found'}")
         return 0 if ok else 1
     res = reconsolidate(dry_run=not a.apply, days=a.days)
-    tag = "预演（未落盘）" if res["dry_run"] else "已执行"
-    print(f"记忆再巩固[{tag}]：冷归档 {len(res['archived'])} 条，近重复合并 {len(res['merged'])} 对。")
+    tag = "dry-run" if res["dry_run"] else "applied"
+    print(f"Reconsolidation [{tag}]: archived={len(res['archived'])}, merged={len(res['merged'])}.")
     for x in res["archived"][:10]:
-        print(f"  [归档] #{x['id']} ({x['kind']}/imp={x['importance']}) {str(x['text'])[:60]}")
+        print(f"  [archive] #{x['id']} ({x['kind']}/imp={x['importance']}) {str(x['text'])[:60]}")
     for m in res["merged"][:10]:
-        print(f"  [合并] #{m['drop_id']} -> #{m['keep_id']} (sim={m['similarity']}) {m['keep_text']}")
+        print(f"  [merge]   #{m['drop_id']} -> #{m['keep_id']} (sim={m['similarity']}) {m['keep_text']}")
     return 0
 
 

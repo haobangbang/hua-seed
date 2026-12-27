@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""hua-seed（花种） · 统一情景流（Episodic Buffer）。
+"""hua-seed · Unified Episodic Buffer.
 
-解决“手和嘴看不见彼此”的问题：
-主对话的工具动作、autonomy 的自主选择、reading 的读书进度、proactive 的主动发言，
-统一以简短结构化事件记入当日情景流，供对话与思考共享。
+Keeps tool actions, autonomous tasks, reading progress, and proactive messages
+in a shared daily episodic stream so chat and reflection stay grounded.
 """
 import json
 from datetime import datetime, timedelta, timezone
@@ -23,7 +22,7 @@ def _today_file(day: Optional[str] = None) -> Path:
 
 
 def record(kind: str, summary: str, detail: str = "") -> None:
-    """记录一条情景事件（线程/进程安全追加）。"""
+    """Append an episodic event safely under a cross-process file lock."""
     text = " ".join((summary or "").split()).strip()
     if not text:
         return
@@ -47,7 +46,7 @@ def record(kind: str, summary: str, detail: str = "") -> None:
 
 
 def recent(limit: int = 8, day: Optional[str] = None) -> list:
-    """读取今天最近 N 条情景事件。"""
+    """Return the most recent N episodic events for a given day."""
     f = _today_file(day)
     if not f.exists():
         return []
@@ -68,11 +67,11 @@ def recent(limit: int = 8, day: Optional[str] = None) -> list:
 
 
 def recent_block(limit: int = 6) -> str:
-    """拼装进提示词的「你今天刚做过的事」块。"""
+    """Format recent episodic events as a prompt section."""
     items = recent(limit)
     if not items:
         return ""
     lines = [f"- [{it.get('ts', '')}] {it.get('summary', '')}" for it in items if it.get("summary")]
     if not lines:
         return ""
-    return "\n\n【你今天刚做过的事（真实凭据，别把做过的说成没做）】\n" + "\n".join(lines)
+    return "\n\n[Actions Taken Today (Verified Evidence)]\n" + "\n".join(lines)

@@ -1,9 +1,10 @@
-"""hua-seed（花种）统一模型出口（OpenAI-compatible）。
+"""hua-seed unified OpenAI-compatible LLM gateway.
 
-原则：
-- 业务模块严禁写死模型名或 API 地址，统一从本模块读取；
-- 默认兼容 DeepSeek / OpenAI / Ollama / vLLM 等所有 OpenAI Chat Completions 协议服务；
-- 配置优先读取环境变量或根目录 `.env`：`LLM_API_KEY`、`LLM_BASE_URL`、`MODEL_FAST`、`MODEL_PRO`、`MODEL_CHAT`、`MODEL_VISION`。
+Principles:
+- Business modules never hardcode model names or API endpoints;
+- Works with DeepSeek, OpenAI, Ollama, vLLM, and any OpenAI Chat Completions endpoint;
+- Configured via env vars or root `.env`:
+  `LLM_API_KEY`, `LLM_BASE_URL`, `MODEL_FAST`, `MODEL_PRO`, `MODEL_CHAT`, `MODEL_VISION`.
 """
 from __future__ import annotations
 
@@ -35,15 +36,15 @@ VISION = _model_env("MODEL_VISION", CHAT)
 DEFAULT = FAST
 
 MODEL_CHOICES = [
-    {"id": FAST, "label": "Fast", "note": "日常对话、轻活"},
-    {"id": PRO, "label": "Pro", "note": "深度思考、兜底模型"},
+    {"id": FAST, "label": "Fast", "note": "Daily chat and lightweight tasks"},
+    {"id": PRO, "label": "Pro", "note": "Deep reasoning and fallback model"},
 ]
 MUST_LIST = (FAST, PRO)
 ALL = tuple(dict.fromkeys((FAST, PRO, CHAT, VISION)))
 
 
 def fallback_for(model: str) -> str:
-    """服务端忙时自动切换到备选模型。"""
+    """Return the fallback model when the primary endpoint is busy."""
     return PRO if str(model).startswith(FAST) else FAST
 
 
@@ -57,10 +58,10 @@ def chat(
     timeout: int = 60,
     source: str = "chat",
 ) -> Dict[str, Any]:
-    """调用 OpenAI-compatible `/v1/chat/completions` 接口（纯标准库）。"""
+    """Call an OpenAI-compatible `/v1/chat/completions` endpoint using stdlib only."""
     key = api_key()
     if not key:
-        raise RuntimeError("缺少 LLM_API_KEY：请复制 .env.example 为 .env 并填入你的 API key。")
+        raise RuntimeError("Missing LLM_API_KEY: copy .env.example to .env and configure your API key.")
 
     use_model = model or DEFAULT
     base = host()
@@ -90,7 +91,7 @@ def chat(
             data = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
         detail = e.read().decode("utf-8", errors="ignore")[:300]
-        raise RuntimeError(f"模型接口 HTTP {e.code}：{detail}") from e
+        raise RuntimeError(f"LLM API HTTP {e.code}: {detail}") from e
 
     usage = data.get("usage") or {}
     try:

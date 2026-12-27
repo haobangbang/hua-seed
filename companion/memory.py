@@ -1,21 +1,20 @@
-"""hua-seed（花种）长期记忆库（轻量 SQLite WAL 版）。
+"""hua-seed long-term memory store (lightweight SQLite WAL).
 
-核心特性：
-- 开启 WAL + busy_timeout（通过 `core.state_io`），并发安全；
-- 尊重 `XH_MEM_SANDBOX=1` 测试沙箱隔离（通过 `core.memdb`）；
-- 写入前自动走 `core.memdomain.classify()` 分域：
-  `system`（工程运维/评审/代码日志）归档至 `data/system_events.jsonl`，永不污染关系记忆提示词；
-- 内置纯标准库中文友好的关键词检索（不强依赖本地向量模型；若需向量检索可接入 `extras/embed_m3.py`）。
+Features:
+- Concurrency-safe WAL + busy_timeout via `core.state_io`;
+- Honors `XH_MEM_SANDBOX=1` sandbox isolation via `core.memdb`;
+- Automatically routes system/ops logs to `data/system_events.jsonl` via `core.memdomain`;
+- Records preference conflicts and downgrades tentative/joke entries (`confidence=0.5`);
+- Zero-dependency keyword + 2-gram search (optional local embeddings in `extras/embed_m3.py`).
 """
 from __future__ import annotations
 
-import json
 import os
 import re
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List
 
 from core import memdb, memdomain, state_io
 
@@ -25,7 +24,10 @@ CST = timezone(timedelta(hours=8))
 ROOT = Path(__file__).resolve().parent.parent
 DB = Path(os.environ.get("HS_DB") or (ROOT / "data" / "memory.db"))
 
-_TENTATIVE_RE = re.compile(r"(开玩笑|瞎说的|随便说说|假设|假如|如果以后)")
+_TENTATIVE_RE = re.compile(
+    r"(开玩笑|瞎说的|随便说说|假设|假如|如果以后|\b(?:just kidding|joking|hypothetically|what if)\b)",
+    re.I,
+)
 
 
 def _char_dice(a: str, b: str) -> float:
@@ -101,10 +103,10 @@ def remember(
     tags: str = "",
     layer: str = "long",
 ) -> Dict[str, object]:
-    """写入一条记忆，自动按 `memdomain` 分域、玩笑/假设降权并检测偏好冲突。"""
+    """Store a memory with domain isolation, tentative downgrade, and preference conflict logging."""
     clean = (text or "").strip()
     if not clean:
-        return {"ok": False, "error": "记忆内容为空"}
+        return {"ok": False, "error": "memory text is empty"}
     domain = memdomain.classify(clean, source)
     if domain == "system":
         memdomain.archive_system(clean, source=source)
@@ -162,7 +164,7 @@ def remember(
 
 
 def _score(query: str, text: str) -> float:
-    """简单有效的中文/英文混合字面重合打分（零依赖）。"""
+    """Zero-dependency bilingual keyword + 2-gram overlap score."""
     q = (query or "").strip().lower()
     t = (text or "").lower()
     if not q or not t:
@@ -174,7 +176,6 @@ def _score(query: str, text: str) -> float:
     for w in tokens:
         if w in t:
             score += 2.0
-    # 2-gram 提升中文召回
     q_compact = "".join(ch for ch in q if ch.isalnum())
     if len(q_compact) >= 2:
         grams = {q_compact[i:i + 2] for i in range(len(q_compact) - 1)}
@@ -184,7 +185,7 @@ def _score(query: str, text: str) -> float:
 
 
 def search(query: str, limit: int = 8, *, include_system: bool = False) -> List[Dict[str, object]]:
-    """检索记忆；默认严格排除 `domain='system'`。"""
+    """Search memories; excludes `domain='system'` by default."""
     if not DB.exists():
         return []
     conn = connect()

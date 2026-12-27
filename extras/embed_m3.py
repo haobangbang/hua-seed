@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""hua-seed（花种） · 语义向量（BGE-M3，int8 ONNX，本地跑，不联网）
+"""hua-seed · Optional local semantic embeddings (BGE-M3 int8 ONNX, offline).
 
-协议跟老的 bin/embed 一样：stdin 每行一段文字，stdout 每行一个 JSON 数组。
+Protocol: one text per line on stdin -> one JSON float vector per line on stdout.
 """
+import os
 import sys
 from pathlib import Path
 
@@ -12,14 +13,12 @@ try:
     from tokenizers import Tokenizer
     _DEPS_OK = True
     _DEPS_ERR = ""
-except Exception as e:  # 可选扩展：没装依赖时不让 import 整棵模块树失败
+except Exception as e:
     np = ort = Tokenizer = None  # type: ignore
     _DEPS_OK = False
     _DEPS_ERR = str(e)
 
 ROOT = Path(__file__).resolve().parent.parent
-import os
-# EMBED_INT8=1 时用 542MB 的 int8（常驻进程用这个，省 3.7GB 内存）
 M = ROOT / "models" / "bge-m3-fp32"
 if os.environ.get("EMBED_INT8") or not (M / "bge-m3-v2.onnx").exists():
     M = ROOT / "models" / "bge-m3"
@@ -31,7 +30,9 @@ _tok = None
 def load():
     global _sess, _tok
     if not _DEPS_OK:
-        raise RuntimeError("向量扩展依赖未安装：pip install numpy onnxruntime tokenizers（%s）" % _DEPS_ERR)
+        raise RuntimeError(
+            "Optional embedding dependencies missing: pip install numpy onnxruntime tokenizers (%s)" % _DEPS_ERR
+        )
     if _sess is None:
         opts = ort.SessionOptions()
         opts.intra_op_num_threads = 4
@@ -62,7 +63,7 @@ def encode(texts):
                 feed[n] = np.zeros_like(ids)
         raw = sess.run(None, feed)[0]
         if raw.ndim == 3:
-            vec = raw[0][:len(enc.ids)].mean(axis=0)   # 平均池化，实测比 CLS 稳
+            vec = raw[0][:len(enc.ids)].mean(axis=0)
         else:
             vec = raw[0]
         v = vec / (np.linalg.norm(vec) + 1e-9)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""hua-seed 工程升级综合沙箱单测（固定时钟，全临时目录隔离）。"""
+"""Comprehensive sandbox unit tests for hua-seed engineering guardrails (fixed clocks, temp dirs)."""
 from __future__ import annotations
 
 import json
@@ -80,8 +80,7 @@ class TestUpgrades(unittest.TestCase):
             self.assertTrue(sb.exists())
             sc = sqlite3.connect(sb)
             try:
-                cnt = sc.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
-                self.assertEqual(cnt, 0)
+                self.assertEqual(sc.execute("SELECT COUNT(*) FROM memories").fetchone()[0], 0)
             finally:
                 sc.close()
             rc = sqlite3.connect(real)
@@ -112,9 +111,9 @@ class TestUpgrades(unittest.TestCase):
             cfg.write_text('{"mode":"normal","deny":["run_cmd"]}', encoding="utf-8")
             ok, why = restrict.decide("run_cmd", restrict.load())
             self.assertFalse(ok)
-            self.assertIn("黑名单", why)
+            self.assertIn("denylist", why)
             self.assertFalse(restrict.allows_tool("run_cmd"))
-            self.assertIn("黑名单", restrict.guard_call("run_cmd", {}))
+            self.assertIn("denylist", restrict.guard_call("run_cmd", {}))
 
             self.assertTrue(restrict._isolated_ok("data/books/a.txt", write=False))
             self.assertFalse(restrict._isolated_ok("data/books/a.txt", write=True))
@@ -128,7 +127,7 @@ class TestUpgrades(unittest.TestCase):
                 json.dumps({"path": "data/notes/ok.md"}), encoding="utf-8"
             )
             bad = restrict.guard_call("apply_edit", {"pid": pid, "path": "data/notes/other.md"})
-            self.assertIn("不能改目标路径", bad)
+            self.assertIn("cannot override target path", bad)
         finally:
             restrict.ROOT = old_root
             if old_env is None:
@@ -141,8 +140,7 @@ class TestUpgrades(unittest.TestCase):
         try:
             netguard.POLICY = {"egress_mode": "direct", "allow_fake_ip_range": True}
             netguard.resolve = lambda host, port=443: ["198.18.0.10"]
-            ok, _why, _info = netguard.check_url("https://example.com")
-            self.assertFalse(ok)
+            self.assertFalse(netguard.check_url("https://example.com")[0])
 
             netguard.POLICY = {"egress_mode": "proxy", "allow_fake_ip_range": True}
             self.assertFalse(netguard.check_url("https://example.com")[0])
@@ -180,7 +178,7 @@ class TestUpgrades(unittest.TestCase):
             tool="remind",
             operation="add",
             outcome="ok",
-            display="已定好提醒 #7",
+            display="Added reminder #7",
             effect="scheduled",
             target_id=7,
             facts={"due": "2026-12-27T21:30:00+08:00"},
@@ -197,13 +195,13 @@ class TestUpgrades(unittest.TestCase):
         self.assertIsInstance(spec, schedule_time.ScheduleSpec)
         self.assertEqual(spec.due_at, datetime(2026, 12, 27, 11, 30, 0, tzinfo=CST))
 
-        spec2 = schedule_time.parse_reminder("半小时后", "", now)
+        spec2 = schedule_time.parse_reminder("+30m", "", now)
         self.assertEqual(spec2.due_at, datetime(2026, 12, 27, 10, 30, 0, tzinfo=CST))
 
         spec3 = schedule_time.parse_reminder("今晚9点半", "", now)
         self.assertEqual(spec3.due_at, datetime(2026, 12, 27, 21, 30, 0, tzinfo=CST))
 
-        spec4 = schedule_time.parse_reminder("每天 08:30", "", now)
+        spec4 = schedule_time.parse_reminder("daily 08:30", "", now)
         self.assertEqual(spec4.rule, "daily:08:30")
         self.assertEqual(spec4.due_at, datetime(2026, 12, 28, 8, 30, 0, tzinfo=CST))
 
@@ -215,35 +213,31 @@ class TestUpgrades(unittest.TestCase):
         self.assertEqual(spec6.due_at, datetime(2027, 1, 2, 9, 0, 0, tzinfo=CST))
 
     def test_factcheck_tool_receipts_and_today_web_slips(self):
-        # Check #6: scheduled then cancelled -> no active remind
         cancelled_trace = [
             {"name": "remind", "status": "ok", "effect": "scheduled", "target_id": 5},
             {"name": "remind", "status": "ok", "effect": "cancelled", "target_id": 5},
         ]
-        res6 = FC._factcheck("已经定好提醒了，今晚9点叫你。", cancelled_trace)
-        self.assertIn("更正", res6)
+        res6 = FC._factcheck("I've set a reminder for tonight at 9.", cancelled_trace)
+        self.assertIn("Correction", res6)
 
-        # Check #8: outbound send conflict
         res8 = FC._factcheck(
-            "这会儿表情包发不出去，先等等吧。",
+            "Sorry, I can't send the sticker right now.",
             [{"name": "send_sticker", "status": "ok", "effect": "sent"}],
         )
-        self.assertIn("已经成功把表情包发出去了", res8)
+        self.assertIn("send_sticker actually succeeded", res8)
 
-        # Check #9: read_book chapter grounding
         res9 = FC._factcheck(
-            "我已经看到第30章了。",
+            "I already read to chapter 30.",
             [{"name": "read_book", "status": "ok", "facts": {"to_chapter": 12}}],
         )
-        self.assertIn("第 12 章", res9)
+        self.assertIn("chapter 12", res9)
 
-        # Today-web relative-time slip guard
-        kws = ["horizon", "trending", "热榜"]
-        self.assertTrue(FC._bad_today_web_time_claims("我那天翻它的时候觉得很有意思", kws, used_web_this_turn=True))
-        self.assertTrue(FC._bad_today_web_time_claims("昨天看 Horizon 就觉得不错", kws))
-        self.assertEqual(FC._bad_today_web_time_claims("你那天不是说看看吗，我刚才看了 Horizon", kws), [])
-        self.assertEqual(FC._bad_today_web_time_claims("昨天打不开 GitHub，今天终于打开 Horizon 了", kws), [])
-        self.assertEqual(FC._bad_today_web_time_claims("我前几天读技术书想到这个", kws), [])
+        kws = ["horizon", "trending"]
+        self.assertTrue(FC._bad_today_web_time_claims("When I was browsing it the other day, it looked neat.", kws, used_web_this_turn=True))
+        self.assertTrue(FC._bad_today_web_time_claims("Yesterday when I saw Horizon on Trending, it stood out.", kws))
+        self.assertEqual(FC._bad_today_web_time_claims("You mentioned yesterday to check GitHub, so I read Horizon just now.", kws), [])
+        self.assertEqual(FC._bad_today_web_time_claims("GitHub failed to load yesterday, but Horizon opened today.", kws), [])
+        self.assertEqual(FC._bad_today_web_time_claims("A few days ago I read a textbook about compilers.", kws), [])
 
     def test_memdomain_query_relation_texts_and_legacy_db(self):
         db = self.tmp / "legacy.db"
@@ -252,9 +246,9 @@ class TestUpgrades(unittest.TestCase):
         c.executemany(
             "INSERT INTO memories(text, source, created_at) VALUES (?, ?, ?)",
             [
-                ("今晚9点记得查收邮件", "chat", "2026-12-20T09:00:00+08:00"),
-                ("工程助手 commit 代码评审未过", "chat", "2026-12-27T09:00:00+08:00"),
-                ("喜欢喝温水不加糖", "chat", "2026-12-26T10:00:00+08:00"),
+                ("Check inbox tonight at 9", "chat", "2026-12-20T09:00:00+08:00"),
+                ("commit failed code review", "chat", "2026-12-27T09:00:00+08:00"),
+                ("Prefers warm water with no sugar", "chat", "2026-12-26T10:00:00+08:00"),
             ],
         )
         c.commit()
@@ -266,8 +260,7 @@ class TestUpgrades(unittest.TestCase):
             skip_expired_relative_days=2,
             now_dt=datetime(2026, 12, 27, 12, 0, 0),
         )
-        self.assertEqual(len(out), 1)
-        self.assertEqual(out[0], "[2026-12-26] 喜欢喝温水不加糖")
+        self.assertEqual(out, ["[2026-12-26] Prefers warm water with no sugar"])
 
     def test_memory_reconsolidate_dry_run_archive_restore_and_merge(self):
         db = self.tmp / "recon.db"
@@ -279,12 +272,12 @@ class TestUpgrades(unittest.TestCase):
                 "INSERT INTO memories(text, kind, importance, source, domain, tags, layer, confidence, created_at) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 [
-                    ("路边看到一片落叶飘过", "fact", 1, "chat", "relation", "", "long", 1.0, "2026-10-01T10:00:00+08:00"),
-                    ("答应周末一起整理书架", "fact", 1, "chat", "relation", "", "long", 1.0, "2026-10-01T10:00:00+08:00"),
-                    ("喜欢在安静环境里阅读技术文档", "preference", 3, "chat", "relation", "", "long", 1.0, "2026-11-01T10:00:00+08:00"),
-                    ("喜欢在安静的环境里阅读技术文档资料", "preference", 3, "chat", "relation", "", "long", 1.0, "2026-11-20T10:00:00+08:00"),
-                    ("喜欢喝热美式咖啡不加牛奶", "preference", 4, "chat", "relation", "", "core", 1.0, "2026-11-02T10:00:00+08:00"),
-                    ("喜欢喝冰美式咖啡加一点牛奶", "preference", 4, "chat", "relation", "", "core", 1.0, "2026-11-22T10:00:00+08:00"),
+                    ("Saw a drifting autumn leaf outside the window", "fact", 1, "chat", "relation", "", "long", 1.0, "2026-10-01T10:00:00+08:00"),
+                    ("Promise to organize the bookshelf this weekend", "fact", 1, "chat", "relation", "", "long", 1.0, "2026-10-01T10:00:00+08:00"),
+                    ("Prefers reading technical docs in a quiet room", "preference", 3, "chat", "relation", "", "long", 1.0, "2026-11-01T10:00:00+08:00"),
+                    ("Prefers reading technical docs in a quiet room daily", "preference", 3, "chat", "relation", "", "long", 1.0, "2026-11-20T10:00:00+08:00"),
+                    ("Drinks hot americano coffee with no milk", "preference", 4, "chat", "relation", "", "core", 1.0, "2026-11-02T10:00:00+08:00"),
+                    ("Drinks iced americano coffee with splash of milk", "preference", 4, "chat", "relation", "", "core", 1.0, "2026-11-22T10:00:00+08:00"),
                 ],
             )
             c.execute(
@@ -300,7 +293,6 @@ class TestUpgrades(unittest.TestCase):
             self.assertEqual(dry["archived"][0]["id"], 1)
             self.assertEqual(len(dry["merged"]), 1)
 
-            # Confirm dry-run did NOT create memories_archived
             check_c = sqlite3.connect(db)
             tables = {r[0] for r in check_c.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
             check_c.close()
@@ -323,32 +315,31 @@ class TestUpgrades(unittest.TestCase):
         old_db = M.DB
         M.DB = db
         try:
-            M.remember("预约限量款邮票的事情已经作罢，明年再说", kind="fact", importance=4)
-            M.remember("已完成 2026-12-23 周报归档", kind="fact", importance=3)
+            M.remember("Limited-edition stamp reservation is cancelled for this year", kind="fact", importance=4)
+            M.remember("Completed 2026-12-23 weekly summary archive", kind="fact", importance=3)
 
-            self.assertTrue(SC.contradicted("晚上九点提醒我去抢限量款邮票", db_path=db))
-            self.assertEqual(SC.contradicted("2026-12-23 的读书计划记得继续", db_path=db), "")
-            self.assertEqual(SC.contradicted("限量款邮票早就作罢了，我不该再提", db_path=db), "")
+            self.assertTrue(SC.contradicted("Reminder tonight: limited-edition stamp reservation", db_path=db))
+            self.assertEqual(SC.contradicted("Reminder: 2026-12-23 reading plan", db_path=db), "")
+            self.assertEqual(SC.contradicted("The limited-edition stamp reservation was already cancelled, my bad", db_path=db), "")
 
-            # proactive.tick() skips stale claim and logs stale_claim
             old_pa = (PA.ROOT, PA.THOUGHTS, PA.FILTERED, PA.STATE, PA.SENT, PA.notifier.send, PA.can_speak)
             PA.ROOT = self.tmp
             PA.THOUGHTS = self.tmp / "thoughts.jsonl"
             PA.FILTERED = self.tmp / "filtered.jsonl"
             PA.STATE = self.tmp / "p_state.json"
             PA.SENT = self.tmp / "p_sent.json"
-            PA.can_speak = lambda: (True, "可以说")
+            PA.can_speak = lambda: (True, "ok")
             sent = []
             PA.notifier.send = lambda text, **k: (sent.append(text) or (True, "ok"))
             try:
                 now_s = datetime.now(CST).isoformat(timespec="seconds")
                 PA.THOUGHTS.write_text(
-                    json.dumps({"ts": now_s, "text": "晚上九点记得提醒我去抢限量款邮票", "importance": 5}, ensure_ascii=False) + "\n",
+                    json.dumps({"ts": now_s, "text": "Reminder tonight: limited-edition stamp reservation", "importance": 5}, ensure_ascii=False) + "\n",
                     encoding="utf-8",
                 )
                 msg = PA.tick()
                 self.assertEqual(sent, [])
-                self.assertIn("没有值得说的念头", msg)
+                self.assertIn("no eligible thoughts", msg)
                 self.assertIn("stale_claim", PA.FILTERED.read_text("utf-8"))
             finally:
                 (PA.ROOT, PA.THOUGHTS, PA.FILTERED, PA.STATE, PA.SENT, PA.notifier.send, PA.can_speak) = old_pa
@@ -356,7 +347,6 @@ class TestUpgrades(unittest.TestCase):
             M.DB = old_db
 
     def test_surf_light_fetch_transient_retry(self):
-        # Transient SSLError retries once and succeeds
         with mock.patch.object(
             netguard,
             "fetch",
@@ -366,13 +356,11 @@ class TestUpgrades(unittest.TestCase):
         self.assertEqual(txt, "ok-body")
         self.assertEqual(m_fetch.call_count, 2)
 
-        # netguard.Blocked must NOT retry
         with mock.patch.object(netguard, "fetch", side_effect=netguard.Blocked("blocked")) as m_blk:
             with self.assertRaises(netguard.Blocked):
                 S._light_fetch_text("https://example.com", retries=2, retry_delay=0.0)
         self.assertEqual(m_blk.call_count, 1)
 
-        # HTTPError must NOT retry
         http_err = urllib.error.HTTPError("https://example.com", 404, "Not Found", {}, None)
         with mock.patch.object(netguard, "fetch", side_effect=http_err) as m_http:
             with self.assertRaises(urllib.error.HTTPError):

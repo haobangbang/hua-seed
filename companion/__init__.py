@@ -1,1 +1,1 @@
-"""hua-seed（花种）伙伴生命体核心回路包。"""
+"""hua-seed companion lifecycle, memory, surfing, scheduling, and health modules."""

@@ -1,7 +1,7 @@
-"""hua-seed（花种）通用静默体检。
+"""hua-seed host-agnostic health check.
 
-检查：配置、SQLite WAL、核心模块导入、restrict.json 模式、Token 预算、任务积压。
-不含任何即时通讯插件 / 语音 / 特定宿主检查；`--json` 输出机器可读结果。
+Verifies: config, SQLite WAL, core module imports, restrict.json mode,
+daily token budget, and overdue tasks. Supports `--json` output.
 """
 from __future__ import annotations
 
@@ -32,14 +32,14 @@ def _check_config():
     try:
         cfg = config.load_config()
         if not isinstance(cfg, dict):
-            return False, "config.load_config() 没返回对象"
+            return False, "config.load_config() did not return a dict"
         name = str(cfg.get("agent_name") or "").strip()
         if not name:
-            return False, "agent_name 为空"
+            return False, "agent_name is empty"
         data = Path(cfg.get("paths", {}).get("data_dir") or "data")
         if data.is_absolute():
-            return False, "paths.data_dir 必须是相对路径（当前：%s）" % data
-        return True, "agent_name=%s；data_dir=%s" % (name, data)
+            return False, "paths.data_dir must be relative (got %s)" % data
+        return True, "agent_name=%s; data_dir=%s" % (name, data)
     except Exception as e:
         return False, "%s: %s" % (type(e).__name__, e)
 
@@ -51,7 +51,7 @@ def _check_wal():
         conn.close()
         return mode == "wal", "memory.db journal_mode=%s" % mode
     except Exception as e:
-        return False, "memory.db 打开失败：%s: %s" % (type(e).__name__, e)
+        return False, "failed to open memory.db: %s: %s" % (type(e).__name__, e)
 
 
 def _check_imports():
@@ -60,8 +60,8 @@ def _check_imports():
         try:
             importlib.import_module(name)
         except Exception as e:
-            bad.append("%s（%s: %s）" % (name, type(e).__name__, str(e)[:80]))
-    return (not bad), ("导入 %d 个核心模块" % len(CORE_MODULES) if not bad else "；".join(bad[:3]))
+            bad.append("%s (%s: %s)" % (name, type(e).__name__, str(e)[:80]))
+    return (not bad), ("imported %d core modules" % len(CORE_MODULES) if not bad else "; ".join(bad[:3]))
 
 
 def _check_restrict():
@@ -69,8 +69,8 @@ def _check_restrict():
         st = restrict.status()
         mode = st.get("mode")
         if mode not in getattr(restrict, "MODES", ("normal", "read_only", "restricted", "paused")):
-            return False, "未知运行模式：%r" % mode
-        return True, "mode=%s；allow=%d 项" % (mode, len(st.get("allow") or []))
+            return False, "unknown mode: %r" % mode
+        return True, "mode=%s; allow=%d" % (mode, len(st.get("allow") or []))
     except Exception as e:
         return False, "%s: %s" % (type(e).__name__, e)
 
@@ -80,8 +80,8 @@ def _check_budget():
         lim = usagelog.daily_limit()
         used = usagelog.today_tokens()
         if lim > 0 and used >= lim:
-            return False, "今日 tokens %d / 上限 %d（已超预算）" % (used, lim)
-        return True, "今日 tokens %d / 上限 %s" % (used, lim if lim > 0 else "不限")
+            return False, "today tokens %d / limit %d (over budget)" % (used, lim)
+        return True, "today tokens %d / limit %s" % (used, lim if lim > 0 else "unlimited")
     except Exception as e:
         return False, "%s: %s" % (type(e).__name__, e)
 
@@ -89,7 +89,7 @@ def _check_budget():
 def _check_tasks():
     try:
         if not GUARDIAN_DB.exists():
-            return True, "暂无任务库"
+            return True, "no task DB yet"
         conn = state_io.connect_sqlite(GUARDIAN_DB)
         conn.row_factory = sqlite3.Row
         try:
@@ -110,43 +110,46 @@ def _check_tasks():
             except Exception:
                 continue
         if overdue:
-            return False, "过期未执行的待办 %d 条：%s" % (len(overdue), "；".join(overdue[:3]))
-        return True, "待办 %d 条，无超过 1 小时的过期任务" % len(rows)
+            return False, "%d overdue task(s) >1h: %s" % (len(overdue), "; ".join(overdue[:3]))
+        return True, "%d pending task(s), none overdue >1h" % len(rows)
     except Exception as e:
-        return False, "任务体检失败：%s: %s" % (type(e).__name__, e)
+        return False, "task check failed: %s: %s" % (type(e).__name__, e)
 
 
 def run_checks() -> list:
     return [
-        ("配置", _check_config()),
+        ("Config", _check_config()),
         ("SQLite WAL", _check_wal()),
-        ("核心模块", _check_imports()),
-        ("运行模式", _check_restrict()),
-        ("Token 预算", _check_budget()),
-        ("任务积压", _check_tasks()),
+        ("Core Modules", _check_imports()),
+        ("Restrict Mode", _check_restrict()),
+        ("Token Budget", _check_budget()),
+        ("Task Backlog", _check_tasks()),
     ]
 
 
 def run() -> tuple:
     checks = run_checks()
     bad = [name for name, (ok, _) in checks if not ok]
-    lines = ["%s %s：%s" % ("✅" if ok else "❌", name, detail) for name, (ok, detail) in checks]
+    lines = ["%s %s: %s" % ("OK" if ok else "FAIL", name, detail) for name, (ok, detail) in checks]
     return (not bad), "\n".join(lines)
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description="hua-seed 通用体检")
+    ap = argparse.ArgumentParser(description="hua-seed health check")
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
     checks = run_checks()
     ok = all(x[1][0] for x in checks)
     if a.json:
-        print(json.dumps({"ok": ok, "checks": [{"name": n, "ok": o, "detail": d} for n, (o, d) in checks]},
-                         ensure_ascii=False, indent=2))
+        print(json.dumps(
+            {"ok": ok, "checks": [{"name": n, "ok": o, "detail": d} for n, (o, d) in checks]},
+            ensure_ascii=False,
+            indent=2,
+        ))
     else:
         for n, (o, d) in checks:
-            print("%s %s：%s" % ("✅" if o else "❌", n, d))
-        print("体检：%s" % ("全过" if ok else "有 %d 项红的" % sum(1 for _n, (o, _d) in checks if not o)))
+            print("%s %s: %s" % ("PASS" if o else "FAIL", n, d))
+        print("Health: %s" % ("ALL PASSED" if ok else "%d FAILED" % sum(1 for _n, (o, _d) in checks if not o)))
     return 0 if ok else 1
 
 

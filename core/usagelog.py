@@ -1,4 +1,4 @@
-"""hua-seed（花种）Token 预算与用量统计（纯标准库）。"""
+"""hua-seed token budget and usage tracker (stdlib only)."""
 from __future__ import annotations
 
 import json

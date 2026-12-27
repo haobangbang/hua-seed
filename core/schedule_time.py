@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""纯函数时间解析与格式化模块。
+"""Pure-function natural-language schedule/time parser and formatter.
 
-约束：
-- 无数据库连接、无文件系统 I/O、无环境变量读取、无系统时钟调用（datetime.now）、无 HTTP；
-- 所有解析函数均显式接收 `now: datetime`，确保同一 `now` 下完全确定、可重放；
-- 兼容 Python 3.9+。
+Constraints:
+- Zero DB access, zero file I/O, zero env reads, zero wall-clock calls (`datetime.now()`), zero HTTP;
+- Every parser accepts an explicit `now: datetime` for deterministic replay and testing;
+- Supports both Chinese and English time expressions, compatible with Python 3.9+.
 """
 from __future__ import annotations
 
@@ -15,11 +15,11 @@ from typing import Optional, Tuple, Union
 
 CST = timezone(timedelta(hours=8))
 WEEKDAY_CN = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "日": 7, "天": 7}
-_WEEKDAY_NAMES = {1: "周一", 2: "周二", 3: "周三", 4: "周四", 5: "周五", 6: "周六", 7: "周日"}
+_WEEKDAY_NAMES = {1: "Mon", 2: "Tue", 3: "Wed", 4: "Thu", 5: "Fri", 6: "Sat", 7: "Sun"}
 
 
 def _cn_number(s: str) -> int:
-    """纯中文数字 -> 整数（零..九十九 / 两 / 21）；非法返回 -1。"""
+    """Convert Chinese numerals or ASCII digits to int; return -1 if invalid."""
     s = (s or "").strip()
     if not s:
         return -1
@@ -44,32 +44,32 @@ def _cn_number(s: str) -> int:
 
 @dataclass(frozen=True)
 class ScheduleSpec:
-    """结构化提醒时间与周期结果。"""
+    """Parsed reminder timestamp and repeat rule."""
     due_at: datetime
     rule: str
 
 
 @dataclass(frozen=True)
 class ParseError:
-    """结构化时间解析错误（附机器可读错误码与用户提示文案）。"""
+    """Structured time-parsing error with machine-readable code and message."""
     code: str
     message: str
 
 
 def _ensure_aware(now: datetime) -> datetime:
     if now is None:
-        raise ValueError("now 参数必填（纯函数模块不读取系统时钟）")
+        raise ValueError("`now` is required (pure module never reads wall-clock time)")
     return now if now.tzinfo is not None else now.replace(tzinfo=CST)
 
 
 def parse_self_when(when: str, now: datetime) -> Optional[datetime]:
-    """把『16:30 / 明天 09:00 / 下午三点』解析成具体时刻；认不出返回 None。"""
+    """Parse expressions like '16:30', 'tomorrow 09:00', or '明天 09:00' into a datetime."""
     cur = _ensure_aware(now)
     w = (when or "").strip()
     if not w:
         return None
     base = cur
-    if "明天" in w or "明早" in w or "明晚" in w:
+    if any(k in w.lower() for k in ("明天", "明早", "明晚", "tomorrow")):
         base = base + timedelta(days=1)
     m = re.search(r"([0-9]{1,2}|[零一二三四五六七八九十两]{1,3})\s*[:：点]\s*([0-9]{1,2})?", w)
     if not m:
@@ -78,9 +78,8 @@ def parse_self_when(when: str, now: datetime) -> Optional[datetime]:
     mm = int(m.group(2) or 0)
     if hh < 0:
         return None
-    if "下午" in w or "晚上" in w or "傍晚" in w:
-        if hh < 12:
-            hh += 12
+    if any(k in w.lower() for k in ("下午", "晚上", "傍晚", "pm")) and hh < 12:
+        hh += 12
     if "凌晨" in w and hh >= 12:
         hh -= 12
     if not (0 <= hh <= 23 and 0 <= mm <= 59):
@@ -92,7 +91,7 @@ def parse_self_when(when: str, now: datetime) -> Optional[datetime]:
 
 
 def align_due_to_rule(target_dt: datetime, rule: str, now: datetime) -> datetime:
-    """按周期规则对齐首次触发时间，避免 due_at 与 repeat_rule 的星期或时刻错位。"""
+    """Align first `due_at` with its repeat rule so weekday and clock time stay consistent."""
     cur_dt = _ensure_aware(now)
     if target_dt.tzinfo is None:
         target_dt = target_dt.replace(tzinfo=cur_dt.tzinfo)
@@ -124,14 +123,22 @@ def align_due_to_rule(target_dt: datetime, rule: str, now: datetime) -> datetime
 
 
 def _parse_remind_when_coded(when: str, now: datetime) -> Tuple[Optional[datetime], str, str, str]:
-    """内部带错误码的提醒时间解析，返回 (target_dt, err_code, err_msg, inferred_repeat)。"""
+    """Internal coded parser returning `(target_dt, err_code, err_msg, inferred_repeat)`."""
     cur = _ensure_aware(now)
     tz = cur.tzinfo
     w = (when or "").strip()
     if not w:
-        return None, "empty_when", "没给提醒时间。写成 21:00、今晚9点半、明天 08:30 或 30分钟后 这样。", ""
+        return None, "empty_when", "Missing reminder time (e.g. '21:00', 'tomorrow 08:30', '+30m', '今晚9点半').", ""
 
-    # 1) 相对时长：先匹配『N个半小时后』，再匹配『半小时后』，防子串抢先命中
+    # 1) Relative offsets: match 'N个半小时后' before '半小时后' to prevent substring preemption
+    m_plus = re.fullmatch(r"\+(\d{1,4})([mh])", w.lower())
+    if m_plus:
+        val, unit = int(m_plus.group(1)), m_plus.group(2)
+        if val <= 0:
+            return None, "non_positive_relative", "Relative offset must be positive (%s)." % w[:30], ""
+        delta = timedelta(minutes=val) if unit == "m" else timedelta(hours=val)
+        return (cur + delta).replace(second=0, microsecond=0), "", "", ""
+
     m_half_h = re.search(r"([0-9]{1,2}|[零一二三四五六七八九十两]{1,3})\s*个半小时以?后", w)
     if m_half_h:
         h_raw = m_half_h.group(1)
@@ -156,25 +163,25 @@ def _parse_remind_when_coded(when: str, now: datetime) -> Tuple[Optional[datetim
             dm = 0
         if dh >= 0 and dm >= 0 and (dh > 0 or dm > 0):
             return (cur + timedelta(hours=dh, minutes=dm)).replace(second=0, microsecond=0), "", "", ""
-        return None, "non_positive_relative", "相对时间须大于 0（%s）。" % w[:30], ""
+        return None, "non_positive_relative", "Relative duration must be positive (%s)." % w[:30], ""
     m_min = re.search(r"([0-9]{1,4}|[零一二三四五六七八九十两]{1,3})\s*分钟?以?后", w)
     if m_min:
         m_raw = m_min.group(1)
         dm = int(m_raw) if m_raw.isdigit() else _cn_number(m_raw)
         if dm > 0:
             return (cur + timedelta(minutes=dm)).replace(second=0, microsecond=0), "", "", ""
-        return None, "non_positive_relative", "相对时间须大于 0（%s）。" % w[:30], ""
+        return None, "non_positive_relative", "Relative duration must be positive (%s)." % w[:30], ""
     if "小时" in w or "分钟" in w:
-        return None, "invalid_relative", "相对时间没看懂或已过去（%s）。写成 30分钟后 / 2小时后 这样。" % w[:30], ""
+        return None, "invalid_relative", "Could not parse relative duration (%s)." % w[:30], ""
 
-    # 2) 提取时分（支持 HH:MM、H点半、H点一刻、H点三刻、H点M分、H点）
+    # 2) Extract hour and minute
     m_tm = re.search(
         r"(?:^|[^0-9])([0-9]{1,2}|[零一二三四五六七八九十两]{1,3})\s*[:：点时]\s*"
         r"(半|一刻|三刻|[0-9]{1,2}|[零一二三四五六七八九十两]{1,3})?",
         w,
     )
     if not m_tm:
-        return None, "invalid_time", "时间没看懂（%s）。写成 21:00、今晚9点半、明天 08:30 或 30分钟后 这样。" % w[:30], ""
+        return None, "invalid_time", "Could not parse time (%s)." % w[:30], ""
     h_tok, m_tok = m_tm.group(1), m_tm.group(2)
     hh = int(h_tok) if h_tok.isdigit() else _cn_number(h_tok)
     if not m_tok:
@@ -190,13 +197,13 @@ def _parse_remind_when_coded(when: str, now: datetime) -> Tuple[Optional[datetim
     else:
         mm = _cn_number(m_tok)
     if hh < 0 or mm < 0:
-        return None, "invalid_time_number", "时间数字没看懂（%s）。" % w[:30], ""
+        return None, "invalid_time_number", "Invalid time numerals (%s)." % w[:30], ""
 
     midnight_roll = 0
     if any(k in w for k in ("晚上", "今晚", "明晚", "午夜")) and hh == 12:
         hh = 0
         midnight_roll = 1
-    elif any(k in w for k in ("下午", "晚上", "傍晚", "今晚", "明晚")) and 1 <= hh < 12:
+    elif any(k in w.lower() for k in ("下午", "晚上", "傍晚", "今晚", "明晚", "pm")) and 1 <= hh < 12:
         hh += 12
     elif "中午" in w and 1 <= hh <= 3:
         hh += 12
@@ -204,21 +211,21 @@ def _parse_remind_when_coded(when: str, now: datetime) -> Tuple[Optional[datetim
         if hh == 12:
             hh = 0
         elif hh > 12:
-            return None, "time_out_of_range", "小时或分钟超出范围（%s）。" % w[:30], ""
+            return None, "time_out_of_range", "Hour/minute out of range (%s)." % w[:30], ""
     if not (0 <= hh <= 23 and 0 <= mm <= 59):
-        return None, "time_out_of_range", "小时或分钟超出范围（%s）。" % w[:30], ""
+        return None, "time_out_of_range", "Hour/minute out of range (%s)." % w[:30], ""
 
     inferred_repeat = ""
-    if "每天" in w or "每日" in w:
+    if any(k in w.lower() for k in ("每天", "每日", "daily", "every day")):
         inferred_repeat = "daily:%02d:%02d" % (hh, mm)
 
-    # 3) 星期表达（每周五 / 下周五 / 周五 / 星期日 / 礼拜天）
+    # 3) Weekday expressions
     m_wk = re.search(r"(每|下)?(?:周|星期|礼拜)([一二三四五六日天1-7])", w)
     if m_wk:
         prefix, dow_raw = m_wk.group(1), m_wk.group(2)
         dow = int(dow_raw) if dow_raw.isdigit() else WEEKDAY_CN.get(dow_raw, 0)
         if not (1 <= dow <= 7):
-            return None, "invalid_weekday", "星期没看懂（%s）。" % w[:30], ""
+            return None, "invalid_weekday", "Invalid weekday (%s)." % w[:30], ""
         if prefix == "每":
             inferred_repeat = "weekly:%d:%02d:%02d" % (dow, hh, mm)
         base = cur.replace(hour=hh, minute=mm, second=0, microsecond=0)
@@ -230,7 +237,7 @@ def _parse_remind_when_coded(when: str, now: datetime) -> Tuple[Optional[datetim
                 days = 7
         return base + timedelta(days=days + midnight_roll), "", "", inferred_repeat
 
-    # 4) 显式年月日 / 无年份月日
+    # 4) Explicit YYYY-MM-DD or MM-DD (year-rollover safe)
     m_ymd = re.search(r"(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})", w)
     m_md = None if m_ymd else re.search(r"(?<!\d)(\d{1,2})(?:月|[-/])(\d{1,2})(?:[日号]|(?=\s|$))", w)
     explicit_date = False
@@ -239,7 +246,7 @@ def _parse_remind_when_coded(when: str, now: datetime) -> Tuple[Optional[datetim
         try:
             target = datetime(int(m_ymd.group(1)), int(m_ymd.group(2)), int(m_ymd.group(3)), hh, mm, 0, tzinfo=tz)
         except ValueError:
-            return None, "invalid_date", "日期不合法（%s）。" % w[:30], ""
+            return None, "invalid_date", "Invalid date (%s)." % w[:30], ""
         target = target + timedelta(days=midnight_roll)
     elif m_md:
         explicit_date = True
@@ -252,15 +259,15 @@ def _parse_remind_when_coded(when: str, now: datetime) -> Tuple[Optional[datetim
             try:
                 target = datetime(cur.year + 1, mon, day, hh, mm, 0, tzinfo=tz) + timedelta(days=midnight_roll)
             except ValueError:
-                return None, "invalid_date", "日期不合法（%s）。" % w[:30], ""
+                return None, "invalid_date", "Invalid date (%s)." % w[:30], ""
     else:
-        # 5) 相对日期关键词或纯时刻
+        # 5) Relative day keywords or bare clock time
         day_off = midnight_roll
-        explicit_today = any(k in w for k in ("今天", "今晚", "今早"))
+        explicit_today = any(k in w.lower() for k in ("今天", "今晚", "今早", "today", "tonight"))
         if "后天" in w:
             day_off += 2
             explicit_date = True
-        elif any(k in w for k in ("明天", "明早", "明晚")):
+        elif any(k in w.lower() for k in ("明天", "明早", "明晚", "tomorrow")):
             day_off += 1
             explicit_date = True
         elif explicit_today:
@@ -268,23 +275,23 @@ def _parse_remind_when_coded(when: str, now: datetime) -> Tuple[Optional[datetim
         target = (cur + timedelta(days=day_off)).replace(hour=hh, minute=mm, second=0, microsecond=0)
         if target <= cur:
             if explicit_today and not inferred_repeat:
-                return None, "past_today", "今天 %02d:%02d 已经过了；要定明天请写「明天 %02d:%02d」。" % (hh, mm, hh, mm), ""
+                return None, "past_today", "Time %02d:%02d today has already passed." % (hh, mm), ""
             if not explicit_date or inferred_repeat:
                 target = target + timedelta(days=1)
 
     if explicit_date and target <= cur and not inferred_repeat:
-        return None, "past_date", "这个时间（%s）已经过了，没法排过去的时间。" % target.strftime("%Y-%m-%d %H:%M"), ""
+        return None, "past_date", "Cannot schedule a past timestamp (%s)." % target.strftime("%Y-%m-%d %H:%M"), ""
     return target, "", "", inferred_repeat
 
 
 def parse_remind_when(when: str, now: datetime) -> Tuple[Optional[datetime], str, str]:
-    """解析提醒时间，返回 (target_dt, err_msg, inferred_repeat)。"""
+    """Parse reminder time, returning `(target_dt, err_msg, inferred_repeat)`."""
     target, _code, err_msg, inferred = _parse_remind_when_coded(when, now)
     return target, err_msg, inferred
 
 
 def parse_remind_repeat(repeat: str, target_dt: datetime, inferred: str = "") -> Tuple[str, str]:
-    """将重复参数规范为 '' / daily:HH:MM / weekly:D:HH:MM。"""
+    """Normalize repeat rule into `''`, `'daily:HH:MM'`, or `'weekly:D:HH:MM'`."""
     r = (repeat or "").strip().lower()
     if not r:
         return inferred, ""
@@ -298,7 +305,7 @@ def parse_remind_repeat(repeat: str, target_dt: datetime, inferred: str = "") ->
         dh, dm = int(m_d.group(1)), int(m_d.group(2) or 0)
         if 0 <= dh <= 23 and 0 <= dm <= 59:
             return "daily:%02d:%02d" % (dh, dm), ""
-        return "", "daily 重复时间不合法：%s" % repeat
+        return "", "Invalid daily repeat time: %s" % repeat
     if r in ("weekly", "week", "每周", "每星期"):
         return "weekly:%d:%02d:%02d" % (target_dt.isoweekday(), hh, mm), ""
     m_w_cn = re.search(r"(?:每)?(?:周|星期|礼拜)([一二三四五六日天1-7])", r)
@@ -314,26 +321,33 @@ def parse_remind_repeat(repeat: str, target_dt: datetime, inferred: str = "") ->
         wm = int(m_w.group(3)) if m_w.group(3) is not None else mm
         if 0 <= wh <= 23 and 0 <= wm <= 59:
             return "weekly:%d:%02d:%02d" % (dow, wh, wm), ""
-    return "", "重复规则没看懂（%s）。支持：留空(一次) / daily(每天) / weekly / 每周一..每周日。" % repeat[:30]
+    return "", "Unrecognized repeat rule (%s). Supported: once / daily / weekly." % repeat[:30]
 
 
-def fmt_repeat_cn(rule: str) -> str:
-    """将内部周期规则格式化为中文可读标签。"""
+def fmt_repeat(rule: str) -> str:
+    """Format an internal repeat rule for display."""
     if not rule:
-        return "一次"
+        return "once"
     if rule.startswith("daily:"):
-        return "每天 %s" % rule[6:]
+        return "daily %s" % rule[6:]
     if rule.startswith("weekly:"):
         parts = rule.split(":")
         try:
-            return "每%s %s:%s" % (_WEEKDAY_NAMES.get(int(parts[1]), parts[1]), parts[2], parts[3] if len(parts) > 3 else "00")
+            return "every %s %s:%s" % (
+                _WEEKDAY_NAMES.get(int(parts[1]), parts[1]),
+                parts[2],
+                parts[3] if len(parts) > 3 else "00",
+            )
         except Exception:
             return rule
     return rule
 
 
+fmt_repeat_cn = fmt_repeat
+
+
 def parse_reminder(when: str, repeat: str, now: datetime) -> Union[ScheduleSpec, ParseError]:
-    """统一结构化入口：parse_reminder(when, repeat, now) -> ScheduleSpec | ParseError。"""
+    """Unified structured entry point returning `ScheduleSpec | ParseError`."""
     cur = _ensure_aware(now)
     target, err_code, err_msg, inferred = _parse_remind_when_coded(when, cur)
     if target is None:

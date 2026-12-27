@@ -1,11 +1,11 @@
-"""hua-seed（花种）主动发言门槛与留痕模块。
+"""hua-seed proactive messaging gate and audit trail.
 
-三道硬门槛（任一不过都不打扰）：
-1. 安静时段不发（默认 23:00–08:00，可在 config.yaml 调整）；
-2. 每日主动发言不超过上限（默认 3 条）；
-3. 两次发言至少间隔最小冷却时间（默认 3 小时）；
-另：命中 `core.memdomain.system_hit()` 的运维/代码念头会被过滤，并记录到
-`data/thoughts_filtered.jsonl`（带命中词与去重），不再静默吞掉。
+Hard gates before speaking:
+1. Quiet hours (default 23:00-08:00, configurable in config.yaml);
+2. Daily message cap (default 3/day);
+3. Minimum cooldown interval (default 3 hours);
+4. System-domain filtering (`core.memdomain.system_hit`) and stale-claim filtering
+   (`companion.statuscheck.contradicted`), both audited in `data/thoughts_filtered.jsonl`.
 """
 from __future__ import annotations
 
@@ -74,20 +74,20 @@ def can_speak() -> Tuple[bool, str]:
     hour = _now().hour
     in_quiet = (hour >= q_start or hour < q_end) if q_start > q_end else (q_start <= hour < q_end)
     if in_quiet:
-        return False, f"安静时段（{q_start:02d}:00–{q_end:02d}:00）"
+        return False, f"quiet hours ({q_start:02d}:00-{q_end:02d}:00)"
     if usagelog.over_budget():
-        return False, "已超今日 Token 预算"
+        return False, "daily token budget exceeded"
     st = _load(STATE, {})
     today = _now().strftime("%Y-%m-%d")
     day_max = int(c.get("day_max", 3))
     count = int(st.get("count", 0)) if st.get("day") == today else 0
     if count >= day_max:
-        return False, f"今天已主动说了 {count}/{day_max} 条"
+        return False, f"daily limit reached ({count}/{day_max})"
     min_gap = int(c.get("min_gap_seconds", 10800))
     last = float(st.get("last", 0) or 0)
     if last and (_now().timestamp() - last) < min_gap:
-        return False, "距离上次主动发言未满冷却间隔"
-    return True, "可以说"
+        return False, "cooldown interval not elapsed"
+    return True, "ok"
 
 
 def pending() -> List[Dict[str, object]]:
@@ -128,7 +128,7 @@ def pending() -> List[Dict[str, object]]:
 def speak(text: str) -> str:
     ok, detail = notifier.send(text, channel="proactive")
     if not ok:
-        return f"未发出：{detail}"
+        return f"not sent: {detail}"
     today = _now().strftime("%Y-%m-%d")
     with state_io.file_lock(STATE):
         st = _load(STATE, {})
@@ -139,19 +139,19 @@ def speak(text: str) -> str:
             sent.append(text)
         state_io.atomic_write_json(SENT, sent[-200:])
     try:
-        episodic.record("proactive", "主动发了一条消息：" + text[:60])
+        episodic.record("proactive", "sent proactive message: " + text[:60])
     except Exception:
         pass
-    return f"已发出（{detail}）：{text[:60]}"
+    return f"sent ({detail}): {text[:60]}"
 
 
 def tick() -> str:
     ok, why = can_speak()
     if not ok:
-        return "不说：" + why
+        return "skipped: " + why
     cands = pending()
     if not cands:
-        return "没有值得说的念头"
+        return "no eligible thoughts"
     from companion import statuscheck
     for cand in cands:
         text = str(cand.get("text") or "").strip()
@@ -162,4 +162,4 @@ def tick() -> str:
             _log_filtered("stale_claim", cand, hit[:80])
             continue
         return speak(text)
-    return "没有值得说的念头"
+    return "no eligible thoughts"

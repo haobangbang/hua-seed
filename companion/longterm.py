@@ -1,9 +1,7 @@
 #!/usr/bin/env python3
-"""hua-seed（花种） · 长期任务（mission）：跨天的事，带进度。
-
-存 data/missions.json，一条一个 dict。
-"""
-import json, time
+"""hua-seed · Multi-day mission tracker stored in `data/missions.json`."""
+import json
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -25,9 +23,15 @@ def save(items):
 def new(title, goal="", due=""):
     items = load()
     mid = max([m.get("id", 0) for m in items] or [0]) + 1
-    items.append({"id": mid, "title": title.strip()[:60], "goal": goal.strip()[:200],
-                  "due": due.strip(), "status": "active", "progress": [],
-                  "created": time.strftime("%Y-%m-%d %H:%M")})
+    items.append({
+        "id": mid,
+        "title": title.strip()[:60],
+        "goal": goal.strip()[:200],
+        "due": due.strip(),
+        "status": "active",
+        "progress": [],
+        "created": time.strftime("%Y-%m-%d %H:%M"),
+    })
     save(items)
     return mid
 
@@ -55,7 +59,7 @@ def close(mid):
 
 
 def find_by_title(q: str):
-    """按标题模糊找一条（用来"这个做完了"）。"""
+    """Fuzzy-match an active mission by title."""
     q = (q or "").strip()
     if not q:
         return None
@@ -71,21 +75,21 @@ def find_by_title(q: str):
 
 
 def listing() -> str:
-    """进行中的在前，做完的垫后（做完的只说一句，不再提）。"""
+    """List active missions first, then completed ones."""
     items = load()
     act = [m for m in items if m.get("status") != "done"]
     done = [m for m in items if m.get("status") == "done"]
     out = []
     if act:
-        out.append("进行中：")
+        out.append("Active:")
         for m in act:
-            last = (m["progress"][-1]["note"] if m.get("progress") else "还没动")
-            out.append("  #%d %s｜%s" % (m["id"], m["title"], last[:40]))
+            last = m["progress"][-1]["note"] if m.get("progress") else "not started"
+            out.append("  #%d %s | %s" % (m["id"], m["title"], last[:40]))
     if done:
-        out.append("\n已做完（不再提）：")
+        out.append("\nCompleted:")
         for m in done:
-            out.append("  ✓ %s" % m["title"])
-    return "\n".join(out) or "（列表是空的）"
+            out.append("  [done] %s" % m["title"])
+    return "\n".join(out) or "(empty)"
 
 
 def active():
@@ -96,12 +100,13 @@ def block(limit=3):
     ms = active()[:limit]
     if not ms:
         return ""
-    out = ["\n\n你手上有这些还没完的事："]
+    out = ["\n\n[Active Multi-Day Missions]"]
     for m in ms:
-        last = (m["progress"][-1]["note"] if m.get("progress") else "还没动")
-        out.append("- #%d %s｜目标：%s｜最近：%s%s" % (
-            m["id"], m["title"], m.get("goal", "")[:40], last[:50],
-            ("｜截止：" + m["due"]) if m.get("due") else ""))
+        last = m["progress"][-1]["note"] if m.get("progress") else "not started"
+        out.append(
+            "- #%d %s | goal: %s | latest: %s%s"
+            % (m["id"], m["title"], m.get("goal", "")[:40], last[:50], (" | due: " + m["due"]) if m.get("due") else "")
+        )
     return "\n".join(out)
 
 
@@ -110,6 +115,6 @@ if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "add":
         print(new(sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else ""))
     elif len(sys.argv) > 1 and sys.argv[1] == "list":
-        print(block() or "（没有进行中的事）")
+        print(block() or "(no active missions)")
     else:
         print(json.dumps(load(), ensure_ascii=False, indent=1))

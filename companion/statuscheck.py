@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""说话前的状态核对：别拿已经完工或作罢的事催人（通用 2-gram + 只读 SQLite 兜底）。
+"""Pre-send status check: prevent nagging about completed or cancelled tasks.
 
-- 只有话里带期限/催促的意思才查；
-- 先走记忆检索，再直查 SQLite 活跃非 system 域中含终结词的记录；
-- 提取通用主题 2-gram（排除纯数字日期碎片），不硬编码私有项目名。
+- Triggers only when a proactive message looks like a deadline/reminder nudge;
+- Checks memory search first, then falls back to a read-only SQLite scan of closed/done records;
+- Uses generic 2-gram + alphanumeric topic extraction (excluding pure-digit date fragments)
+  with zero hardcoded private project names.
 """
 from __future__ import annotations
 
@@ -18,6 +19,7 @@ CLAIM_WORDS = (
     "收尾", "压到", "什么情况", "还没", "完事", "干完", "忙完",
     "晚上", "明晚", "九点", "十点", "八点", "几点", "到点", "提前",
     "提醒", "预约", "翻出来", "备好", "抢", "准时", "喊你", "敲你",
+    "deadline", "reminder", "tonight", "tomorrow", "don't forget", "due",
 )
 
 PROJECT_WORDS: tuple = ()
@@ -27,10 +29,12 @@ DONE_WORDS = (
     "都完成了", "不用再提", "别再翻",
     "作罢", "不用了", "不再提", "明年再说", "已取消", "取消了", "没抢到",
     "已经结束", "已结束",
+    "cancelled", "canceled", "completed", "already done", "delivered", "dropped",
 )
 
 SELF_ACK_WORDS = (
     "作罢", "不用了", "不再提", "早作罢", "翻旧账", "我多嘴", "不该提", "嘴硬", "张口就翻出", "又翻出",
+    "already cancelled", "my bad", "shouldn't have brought up",
 )
 
 _STOP_PHRASES = sorted((
@@ -48,10 +52,15 @@ _STOP_PHRASES = sorted((
 ), key=len, reverse=True)
 _ZH_SEG_RE = re.compile(r"[\u4e00-\u9fff]+")
 _EN_TOK_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9_-]{1,}")
+_EN_STOP = frozenset({
+    "the", "and", "for", "that", "this", "with", "about", "your", "tonight",
+    "tomorrow", "today", "reminder", "don", "forget", "cancelled", "canceled",
+    "completed", "already", "done", "was", "has", "have", "been",
+})
 
 
 def topic_bigrams(text: str) -> Set[str]:
-    """提取文本中的通用主题词（中文 2-gram + 非纯数字英文 token）。"""
+    """Extract generic topic tokens (Chinese 2-grams + non-numeric English words)."""
     s = str(text or "")
     for p in _STOP_PHRASES:
         s = s.replace(p, " ")
@@ -61,20 +70,23 @@ def topic_bigrams(text: str) -> Set[str]:
             for i in range(len(seg) - 1):
                 out.add(seg[i:i + 2])
     for tok in _EN_TOK_RE.findall(s):
-        out.add(tok.lower())
+        low = tok.lower()
+        if low not in _EN_STOP:
+            out.add(low)
     return out
 
 
 def looks_like_claim(text: str, project_words: Optional[Iterable[str]] = None) -> bool:
-    t = str(text or "")
+    t = str(text or "").lower()
     pws = tuple(project_words) if project_words is not None else PROJECT_WORDS
-    return any(w in t for w in CLAIM_WORDS) or any(w in t for w in pws)
+    return any(w in t for w in CLAIM_WORDS) or any(w.lower() in t for w in pws)
 
 
 def _line_matches_done(t: str, t_grams: Set[str], subjects: list, s2: str) -> bool:
-    if not s2 or not any(w in s2 for w in DONE_WORDS):
+    s2_low = s2.lower()
+    if not s2 or not any(w in s2_low for w in DONE_WORDS):
         return False
-    if subjects and any(sub in s2 for sub in subjects):
+    if subjects and any(sub.lower() in s2_low for sub in subjects):
         return True
     if t_grams and len(t_grams & topic_bigrams(s2)) >= 2:
         return True
@@ -84,19 +96,20 @@ def _line_matches_done(t: str, t_grams: Set[str], subjects: list, s2: str) -> bo
 
 
 def contradicted(text: str, db_path=None, project_words: Optional[Iterable[str]] = None) -> str:
-    """这句话在拿"已经完工/作罢/取消"的事催吗？返回那条记忆（冲突）或空串。"""
+    """Return the contradicting closed/cancelled memory text, or empty string if clear."""
     t = str(text or "")
+    t_low = t.lower()
     pws = tuple(project_words) if project_words is not None else PROJECT_WORDS
-    if not looks_like_claim(t, pws) or any(w in t for w in SELF_ACK_WORDS):
+    if not looks_like_claim(t, pws) or any(w in t_low for w in SELF_ACK_WORDS):
         return ""
-    subjects = [w for w in pws if w in t]
+    subjects = [w for w in pws if w.lower() in t_low]
     t_grams = topic_bigrams(t)
 
-    # 通道 A：默认走 companion.memory 检索
+    # Channel A: companion.memory search
     if db_path is None:
         try:
             from companion import memory as M
-            queries = [t[:120]] + [s + " 完工 交付" for s in subjects]
+            queries = [t[:120]] + [s + " done cancelled" for s in subjects]
             for q in queries:
                 for row in (M.search(q, limit=4) or []):
                     s2 = str(row.get("text") or "").strip()
@@ -105,7 +118,7 @@ def contradicted(text: str, db_path=None, project_words: Optional[Iterable[str]]
         except Exception:
             pass
 
-    # 通道 B：直查 SQLite 闭环记忆兜底（只读模式，不写库）
+    # Channel B: read-only SQLite fallback scanning all active non-system closed rows
     if db_path is not None:
         p = Path(db_path)
     else:
@@ -125,7 +138,7 @@ def contradicted(text: str, db_path=None, project_words: Optional[Iterable[str]]
                     conds.append("merged_into IS NULL")
                 if "domain" in cols:
                     conds.append("(domain IS NULL OR domain<>'system')")
-                done_sql = " OR ".join("text LIKE ?" for _ in DONE_WORDS)
+                done_sql = " OR ".join("lower(text) LIKE ?" for _ in DONE_WORDS)
                 conds.append(f"({done_sql})")
                 where_sql = " WHERE " + " AND ".join(conds)
                 params = tuple(f"%{w}%" for w in DONE_WORDS)
@@ -152,7 +165,7 @@ def main() -> int:
     import sys
     for t in sys.argv[1:]:
         c = contradicted(t)
-        print(("旧账：" + c) if c else "可以发")
+        print(("STALE: " + c) if c else "OK")
     return 0
 
 

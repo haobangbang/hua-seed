@@ -1,12 +1,9 @@
 #!/usr/bin/env python3
-"""常驻的向量服务：一行文字进，一行 JSON 向量出。
+"""Optional resident embedding server: one line of text in -> one JSON vector out.
 
-两种模式：
-  python3 embed_serve.py            # stdin 管道（旧协议，批量/兜底）
-  python3 embed_serve.py --serve    # 127.0.0.1:8793 单例服务（2026-11-26 Phase 5）
-
-单例：端口 bind 失败就说明已经有一个在跑，直接退出。空闲 5 分钟没请求自动退出，
-省 542MB 内存；下次 memory_search 会自己把它拉起来（模型加载约 1 秒）。
+Modes:
+  python3 embed_serve.py            # stdin/stdout pipe mode
+  python3 embed_serve.py --serve    # 127.0.0.1:8793 singleton daemon (auto-exits after idle timeout)
 """
 import json
 import os

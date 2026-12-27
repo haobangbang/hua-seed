@@ -1,4 +1,4 @@
-# 真实配置与密钥（绝不入库）
+# Real configs and secrets (never commit)
 .env
 config.yaml
 persona.yaml
@@ -7,7 +7,7 @@ net_policy.json
 domain_rules.json
 .privacy_blocklist
 
-# 运行时数据与日志
+# Runtime data and logs
 data/*
 !data/.gitkeep
 logs/
@@ -20,7 +20,7 @@ backups/
 *.bak
 *.bak-*
 
-# Python 与开发环境
+# Python & dev environment
 __pycache__/
 *.py[cod]
 *.egg-info/

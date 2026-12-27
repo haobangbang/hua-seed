@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
-"""hua-seed（花种） · 事件总线：所有入口都往这里塞事件，她一个循环统一处理。"""
-import json, sqlite3, time
+"""hua-seed · Lightweight SQLite event bus for unifying inbound triggers."""
+import json
+import sqlite3
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -24,8 +26,10 @@ def conn():
 def push(source, kind, payload=None, priority=5, dedupe=""):
     c = conn()
     try:
-        cur = c.execute("INSERT INTO events(ts,source,kind,payload,priority,dedupe) VALUES(?,?,?,?,?,?)",
-                        (time.time(), source, kind, json.dumps(payload or {}, ensure_ascii=False), priority, dedupe))
+        cur = c.execute(
+            "INSERT INTO events(ts,source,kind,payload,priority,dedupe) VALUES(?,?,?,?,?,?)",
+            (time.time(), source, kind, json.dumps(payload or {}, ensure_ascii=False), priority, dedupe),
+        )
         c.commit()
         return cur.lastrowid
     except sqlite3.IntegrityError:
@@ -36,36 +40,47 @@ def push(source, kind, payload=None, priority=5, dedupe=""):
 
 def pop(limit=3):
     c = conn()
-    rows = c.execute("SELECT id,ts,source,kind,payload,priority FROM events WHERE status='new' "
-                     "ORDER BY priority ASC, ts ASC LIMIT ?", (limit,)).fetchall()
+    rows = c.execute(
+        "SELECT id,ts,source,kind,payload,priority FROM events WHERE status='new' "
+        "ORDER BY priority ASC, ts ASC LIMIT ?",
+        (limit,),
+    ).fetchall()
     for r in rows:
         c.execute("UPDATE events SET status='doing' WHERE id=?", (r[0],))
     c.commit()
     c.close()
-    return [{"id": r[0], "ts": r[1], "source": r[2], "kind": r[3],
-             "payload": json.loads(r[4] or "{}"), "priority": r[5]} for r in rows]
+    return [
+        {"id": r[0], "ts": r[1], "source": r[2], "kind": r[3], "payload": json.loads(r[4] or "{}"), "priority": r[5]}
+        for r in rows
+    ]
 
 
 def ack(eid, result=""):
     c = conn()
-    c.execute("UPDATE events SET status='done', handled_at=?, result=? WHERE id=?",
-              (time.time(), str(result)[:500], eid))
+    c.execute(
+        "UPDATE events SET status='done', handled_at=?, result=? WHERE id=?",
+        (time.time(), str(result)[:500], eid),
+    )
     c.commit()
     c.close()
 
 
 def fail(eid, result=""):
     c = conn()
-    c.execute("UPDATE events SET status='failed', handled_at=?, result=? WHERE id=?",
-              (time.time(), str(result)[:500], eid))
+    c.execute(
+        "UPDATE events SET status='failed', handled_at=?, result=? WHERE id=?",
+        (time.time(), str(result)[:500], eid),
+    )
     c.commit()
     c.close()
 
 
 def recent(n=50):
     c = conn()
-    rows = c.execute("SELECT id,ts,source,kind,status,substr(result,1,120) FROM events "
-                     "ORDER BY id DESC LIMIT ?", (n,)).fetchall()
+    rows = c.execute(
+        "SELECT id,ts,source,kind,status,substr(result,1,120) FROM events ORDER BY id DESC LIMIT ?",
+        (n,),
+    ).fetchall()
     c.close()
     return [{"id": r[0], "ts": r[1], "source": r[2], "kind": r[3], "status": r[4], "result": r[5]} for r in rows]
 

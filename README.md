@@ -1,123 +1,129 @@
-# hua-seed（花种）· 本地 AI 伙伴空心骨架
+# hua-seed · Local-First AI Companion Skeleton
 
-**中文** | [English](README_EN.md)
+**English** | [中文](README_CN.md)
 
-`hua-seed` 是一个**只保留空壳与工程护栏**的本地 AI 伙伴种子：
-有记忆、会思考、会主动开口、会轻量冲浪，但默认克制、可审计、可替换。
-它不是一个聊天壳，也不是一只没有边界的自动代理——先有规矩，再长出性格。
+`hua-seed` is a **hollow skeleton with production engineering guardrails** for building a local-first AI companion in pure Python standard library:
+it remembers, reflects, speaks proactively, and lightly browses GitHub Trending — while staying restrained, auditable, and swappable by default.
+It is neither a thin chat wrapper nor an unbounded autonomous agent: **guardrails first, personality second.**
 
-## 核心卖点：4 道工程护栏
+## Why hua-seed? 4 Engineering Guardrails
 
-1. **结构化回执 + 事实核查防吹牛**：`core/tool_result.py` 统一产出 `ToolResult` 回执；
-   `core/factcheck.py` 消费结构化 `status` / `effect` / `target_id` / `facts`，在出口完成 9 道核对
-   （凭据、日期、看板、写盘、开工、提醒、链接、外发冲突、阅读章节），并提供今日网页相对时间口误检测
-   `_bad_today_web_time_claims`；`core/schedule_time.py` 为纯函数时间解析器（显式传 `now`，零 I/O）。
-2. **只降不升的权限闸 + 显式出口防 SSRF**：`core/restrict.py` 严格校验配置结构、`deny` 优先于 `normal`、
-   四档模式（`normal` / `read_only` / `restricted` / `paused`）坏配置默认收紧，`apply_edit` 严格锁定提案路径；
-   `core/netguard.py` 支持显式 `egress_mode`（`direct` 请求级数字 IP 连接器 / `proxy` 强制可信代理），
-   拦截 IPv4-mapped 回环、CGNAT、字面量 fake-IP 与非法端口，重定向跨源自动剥离敏感头。
-3. **记忆分域 + 周度再巩固 + 防旧账幻觉**：`core/memdomain.py` 自动分域并支持 `query_relation_texts`
-   带日期前缀与过滤过期相对时间承诺；`companion/memory.py` 支持偏好冲突记录与玩笑/假设降权；
-   `companion/memory_reconsolidate.py`（`app.py reconsolidate`）提供只读预演、零召回冷碎片归档/恢复、
-   链式合并展平与 `span:` 时间跨度；`companion/statuscheck.py` 用通用 2-gram + 只读 SQLite 兜底拦住旧账催促。
-4. **原子写 + Backup API 沙箱 + 静默体检**：`core/state_io.py` 真实校验 SQLite `WAL`/`busy_timeout`
-   PRAGMA 生效状态；`core/memdb.py` 用 Backup API 一致复制结构并逐表验空后再原子发布沙箱库；
-   `companion/surf.py` 支持瞬时 TLS/连接 1 次重试与并发锁配额预占；`companion/proactive.py`
-   发送前重核 `statuscheck` 并持锁更新状态；`companion/health.py` 一键体检全核心模块。
+1. **Structured Tool Receipts & Anti-Hallucination Fact-Checking**
+   - `core/tool_result.py` emits a single structured `ToolResult` contract (`status` / `effect` / `target_id` / `facts`).
+   - `core/factcheck.py` consumes those receipts to run **9 outbound checks** before any reply is sent: evidence claims, date arithmetic, board state, file writes, execution claims, reminder scheduling, fabricated links (GitHub/BV), outbound-send contradictions, and book-reading chapter grounding — plus `_bad_today_web_time_claims` to catch relative-day slips ("the other day" for a page just read today).
+   - `core/schedule_time.py` is a pure-function natural-language time parser (explicit `now: datetime`, zero I/O, deterministic replay).
 
-## 5 分钟启动
+2. **Fail-Closed Permission Gate & Explicit-Egress SSRF Defense**
+   - `core/restrict.py` enforces four downward-only modes (`normal` / `read_only` / `restricted` / `paused`). Broken or missing config fails closed to `restricted`; `deny` always overrides `normal`; `apply_edit` locks its target strictly to the pending proposal path.
+   - `core/netguard.py` enforces explicit `egress_mode` (`direct` with per-request pinned numeric-IP HTTP/HTTPS connectors and SNI verification, or `proxy` bound strictly to a validated `trusted_proxy`), blocks IPv4-mapped loopback, CGNAT, literal fake-IPs, and bad ports, re-validates every redirect hop, and strips sensitive headers across origins.
 
-要求：Python 3.9+。核心运行只用标准库；`PyYAML` 是可选增强。
+3. **Memory Domain Isolation, Weekly Reconsolidation & Stale-Promise Guard**
+   - `core/memdomain.py` separates relationship memory (`relation`) from engineering/ops noise (`system`, archived to `data/system_events.jsonl`), and provides `query_relation_texts` with `[YYYY-MM-DD]` date prefixes and automatic expiration of stale one-off relative commitments ("tonight at 9" from days ago).
+   - `companion/memory.py` records preference conflicts and downgrades joke/hypothetical statements (`confidence=0.5`, `#tentative`).
+   - `companion/memory_reconsolidate.py` (`app.py reconsolidate`) runs **zero-token** weekly consolidation: read-only `--dry-run` preview, reversible archival of zero-recall cold fragments (`--restore ID`), chained merge flattening, and `span:YYYY-MM-DD~YYYY-MM-DD` provenance tags.
+   - `companion/statuscheck.py` uses generic 2-gram topic matching (excluding pure-digit date fragments) plus a read-only SQLite fallback to block nagging about already completed or cancelled tasks.
+
+4. **Verified SQLite WAL, Backup-API Sandbox & Silent Self-Health**
+   - `core/state_io.py` performs atomic file replacement with cross-process locks and **verifies** that `PRAGMA journal_mode = WAL` and `PRAGMA busy_timeout` actually took effect.
+   - `core/memdb.py` (`XH_MEM_SANDBOX=1`) clones the schema via SQLite's Backup API into a temp file, empties every data table, hard-verifies zero leftover rows, and atomically publishes the sandbox DB.
+   - `companion/surf.py` adds 1-time transient TLS/connection retry (never retrying `Blocked` or `HTTPError`) and file-locked daily quota reservation with rollback on failure.
+   - `companion/proactive.py` re-checks `statuscheck` before sending and updates state under a lock; `companion/health.py` runs a full silent health check across all 18 core modules.
+
+## 5-Minute Quickstart
+
+Requires **Python 3.9+**. Core runtime uses only the Python standard library (`PyYAML` is optional).
 
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 
-cp .env.example .env                 # 填入 OpenAI-compatible 服务密钥（chat/think/surf 需要）
-cp config.example.yaml config.yaml   # 按需修改称呼、路径、预算
-cp persona.example.yaml persona.yaml # 按需写你想要的伙伴人格
+cp .env.example .env                 # Add an OpenAI-compatible API key (only needed for chat/think/surf)
+cp config.example.yaml config.yaml   # Customize names, paths, and budgets
+cp persona.example.yaml persona.yaml # Define your companion's persona
 cp restrict.example.json data/restrict.json
 
-# 本地命令无需模型密钥：
+# Local commands work with zero API key:
 python3 app.py health
-python3 app.py remember "用户喜欢简洁直接的表达" --kind preference
-python3 app.py search "简洁"
-python3 app.py remind --at "20:00" --text "休息一下"
+python3 app.py remember "User prefers concise, direct replies" --kind preference
+python3 app.py search "concise"
+python3 app.py remind --at "20:00" --text "Take a short break"
 python3 app.py remind --list
+python3 app.py reconsolidate         # Read-only dry-run preview (zero tokens)
 python3 app.py find_surf --keyword "agent"
 
-# 需要 LLM_API_KEY / 兼容接口的模型：
-python3 app.py chat "你好，先介绍一下你自己"
+# Commands using LLM_API_KEY (any OpenAI-compatible endpoint):
+python3 app.py chat "Hi, introduce yourself briefly"
 python3 app.py think
 python3 app.py surf
 ```
 
-没有 `.env` 时，`remember`、`search`、`health`、`remind`、`find_surf`、`proactive`
-仍可完整运行；`chat` / `think` / `surf` 会明确提示缺模型配置。
-所有真实配置、密钥、数据库、笔记与队列都在 `data/` 或 `.env`，已被 `.gitignore` 忽略。
+Without `.env`, `remember`, `search`, `health`, `remind`, `reconsolidate`, `find_surf`, and `proactive` all work offline.
+All real configs, keys, databases, notes, and queues live under `data/` or `.env` and are ignored by `.gitignore`.
 
-## 它现在会什么
+## What It Includes
 
-- `companion/memory.py`：SQLite WAL 记忆库，自动分域，关键词 + 2-gram 检索；
-- `companion/thinker.py`：读最近对话与当天冲浪笔记，生成 0–2 条值得主动说的念头；
-- `companion/proactive.py`：安静时段、每日上限、冷却间隔；系统域念头过滤并留痕；
-- `companion/surf.py`：轻量 HTTP（`core.netguard.fetch`）抓 GitHub Trending，每次选 1 个仓库，
-  README 多路径回退清洗（约 3000–4000 字）+ 外部资料防注入包装；`find_surf` 只读检索；
-  GitHub 每天最多 1 次，笔记带真实 URL，**不写入 inbox**；
-- `companion/guardian.py`：SQLite 任务调度（`remind` / `think` / `surf`），失败记
-  `failed` / `last_fail`，不会静默标完成；通知统一走 `core/adapters/notifier.py`；
-- `companion/health.py`：通用体检，不绑任何特定宿主或通讯插件。
+- `companion/memory.py`: SQLite WAL memory store with automatic domain routing, conflict tracking, and zero-dependency keyword + 2-gram search.
+- `companion/memory_reconsolidate.py`: Zero-token cold-fragment archival/restore and near-duplicate merging with time spans.
+- `companion/statuscheck.py`: Generic stale-promise detector preventing reminders about completed/cancelled items.
+- `companion/thinker.py`: Reviews recent chats, dated relation memories, and daily surf notes to generate 0–2 proactive thoughts.
+- `companion/proactive.py`: Quiet hours, daily cap, cooldown, system-domain & stale-claim filtering with audit trails.
+- `companion/surf.py`: Lightweight stdlib HTTP (`core.netguard.fetch`) for GitHub Trending (max 1/day, transient TLS retry, README fallback cleaning, prompt-injection wrapping, real URLs, never polluting inbox).
+- `companion/guardian.py`: SQLite task scheduler (`remind` / `think` / `surf`) with explicit failure tracking (`failed` / `last_fail`) and pluggable `core/adapters/notifier.py`.
+- `companion/health.py`: Host-agnostic health check (`--json` supported).
 
-**刻意没做**：没有 shell 自动执行、没有浏览器自动化、没有内置任何即时通讯私有协议、
-没有默认联网或自动写入真实记忆的后台进程。你需要时自己接适配器。
+**Deliberate Non-Goals**: No automatic shell execution, no browser automation, no proprietary IM protocols, and no background daemons writing real memory by default. Plug in your own adapters when you need them.
 
-## 命令一览
+## Command Reference
 
-| 命令 | 用途 | 是否需要模型密钥 |
+| Command | Purpose | Requires LLM Key |
 |---|---|---|
-| `app.py chat "..."` | 记忆检索 + 受权限保护的冲浪检索 + 事实核查后的对话 | 是 |
-| `app.py remember "..." [--kind --importance]` | 写入记忆（自动分域） | 否 |
-| `app.py search "..."` | 检索关系记忆 | 否 |
-| `app.py find_surf [--date --keyword]` | 只读查冲浪笔记/链接 | 否 |
-| `app.py think` | 生成自主念头 | 是 |
-| `app.py proactive` | 按门槛投递一条念头到 notifier | 否 |
-| `app.py surf` | GitHub Trending 轻量冲浪（每日一次） | 是 |
-| `app.py remind --at ... --text ...` / `--list` / `--cancel ID` | 本地提醒任务 | 否 |
-| `app.py reconsolidate [--apply] [--days 30] [--restore ID]` | 周度记忆再巩固（默认只读预演，零 Token） | 否 |
-| `app.py health [--json]` | 通用健康检查 | 否 |
+| `app.py chat "..."` | Memory + guarded surf search + fact-checked reply | Yes |
+| `app.py remember "..." [--kind --importance]` | Store a memory (auto domain isolation) | No |
+| `app.py search "..."` | Search relationship memories | No |
+| `app.py find_surf [--date --keyword]` | Read-only search of surf notes & URLs | No |
+| `app.py think` | Generate 0–2 proactive thoughts | Yes |
+| `app.py proactive` | Deliver one vetted thought via notifier | No |
+| `app.py surf` | Lightweight GitHub Trending surf (1/day cap) | Yes |
+| `app.py remind --at ... --text ...` / `--list` / `--cancel ID` | Local reminder scheduler | No |
+| `app.py reconsolidate [--apply] [--days 30] [--restore ID]` | Weekly memory reconsolidation (read-only dry-run by default) | No |
+| `app.py health [--json]` | General health check | No |
 
-## 目录
+## Project Layout
 
 ```text
-app.py                 极简入口
-core/                  配置、模型出口、ToolResult 契约、纯函数时间解析、状态原子写、Backup API 沙箱、显式出口防 SSRF、严格权限闸、9 道事实核查、分域
-core/adapters/         通知适配器（默认 CLI + data/outbox.jsonl，可配 webhook）
-companion/             记忆、周度再巩固、通用旧账核对、思考、主动发言、冲浪、调度、体检与轻量看板等
-extras/                可选向量检索扩展（需要额外依赖）
-scripts/privacy_scan.py 发布前密钥/隐私扫描硬门禁
-tests/                 全隔离沙箱单测
-data/                  运行时私有数据（不入库，仅保留 .gitkeep）
+app.py                   Minimal CLI entry point
+core/                    Config, LLM adapter, ToolResult contract, pure schedule_time, atomic state_io,
+                         Backup-API memdb sandbox, explicit-egress netguard, fail-closed restrict,
+                         9-check factcheck, memory domain isolation
+core/adapters/           Notifier adapter (CLI + data/outbox.jsonl by default; optional webhook)
+companion/               Memory, weekly reconsolidation, stale-claim statuscheck, thinker, proactive,
+                         surf, guardian scheduler, health check, lightweight board
+extras/                  Optional local vector embedding helpers
+scripts/privacy_scan.py  Pre-release secret, PII & Git-metadata scanner gate
+tests/                   Fully isolated sandbox test suites
+data/                    Runtime private data (gitignored; only .gitkeep is tracked)
 ```
 
-`data/` 是私有区：记忆、对话、冲浪笔记、提醒队列、outbox 都在这里。发布或分享前请运行：
+## Pre-Release Privacy Gate
+
+`data/` is your private area. Before publishing or sharing any fork, run:
 
 ```bash
 python3 scripts/privacy_scan.py
 ```
 
-本地可创建被 `.gitignore` 忽略的 `.privacy_blocklist`（每行一个私有专名或业务词），
-扫描器会一并检查；**不要把私有词表提交进仓库**。
+You can also place a gitignored `.privacy_blocklist` (one private term per line) in the repo root; the scanner checks both repository files and Git commit metadata against it. **Never commit `.privacy_blocklist`.**
 
-## 协议
+## License
 
-本项目采用 **MIT + NO CLAUDE License（`MITNC-1.0` / `LicenseRef-MITNC-1.0`）**，
-版权署名：`2026 Chaixiansheng`。
+This project is licensed under the **MIT + NO CLAUDE License (`MITNC-1.0` / `LicenseRef-MITNC-1.0`)**,
+Copyright (c) `2026 Chaixiansheng`.
 
-这是一份 **Source-available** 许可：源代码可查看、学习与非 Claude 场景下复用，
-但包含 NO CLAUDE 限制，**不是 OSI 意义上的无限制开源许可**。完整条款以根目录
-[`LICENSE`](LICENSE) 为准；使用、分发或二次开发前请先阅读它。
+This is a **Source-available** license: the source code is available to inspect, learn from, and reuse outside Claude-restricted contexts,
+but it includes the NO CLAUDE restriction and is **not an unrestricted OSI-approved open-source license**.
+Please read [`LICENSE`](LICENSE) in full before using, distributing, or building upon this repository.
 
 ---
 
-*它是一颗种子，不是成品。先让它守规矩，再让它慢慢长成你的伙伴。*
+*It is a seed, not a finished product. Give it guardrails first, then let it grow into your companion.*

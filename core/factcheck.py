@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""hua-seed（花种） · 说话前事实核查与证据门槛（支持 ToolResult 结构化回执）。"""
+"""hua-seed · Outbound fact-checking and evidence gates (consumes ToolResult receipts)."""
 import os
 import re
 from datetime import datetime
@@ -31,7 +31,7 @@ def _cn2int(s: str) -> int:
 
 
 def _news_claims(ans: str) -> list:
-    """检查是否在不查网的情况下报新闻细节。"""
+    """Detect detailed breaking-news assertions made without a web lookup."""
     a = ans or ""
     hits = [m for m in NEWS_MARKS if m in a]
     if len(hits) >= 2 and len(a) <= 400:
@@ -40,7 +40,7 @@ def _news_claims(ans: str) -> list:
 
 
 def _cn_number(s: str) -> int:
-    """中文数字 -> 整数（第十四章 / 三百二十一 / 21）。"""
+    """Parse Chinese numerals or ASCII digits into an integer."""
     s = (s or "").strip()
     if not s:
         return -1
@@ -64,7 +64,7 @@ def _cn_number(s: str) -> int:
 
 
 def _bad_chapter_claims(ans: str, real: int) -> list:
-    """回复中声明的「看到第X章」与真实进度对比（差 3 章以上算没依据）。"""
+    """Compare claimed reading chapter against actual verified chapter (>3 chapters off)."""
     if real <= 0:
         return []
     out = []
@@ -75,11 +75,15 @@ def _bad_chapter_claims(ans: str, real: int) -> list:
             out.append((m.group(0), n))
         elif n > 0 and not past and ("了" in m.group(0) or "了" in ans[m.end():m.end() + 3]) and abs(n - real) > 3:
             out.append((m.group(0), n))
+    for m in re.finditer(r"\b(?:read to|reached|at|on)\s+chapter\s+(\d+)\b", ans, re.I):
+        n = int(m.group(1))
+        if abs(n - real) > 3:
+            out.append((m.group(0), n))
     return out
 
 
 def _bad_time_claims(ans: str, now_hour: int) -> list:
-    """回复中提到的具体钟点与当前小时差太远 -> 返回对不上的说法。"""
+    """Detect clock-hour claims that contradict the live local hour by >2 hours."""
     bad = []
     for m in re.finditer(r"(?:现在|已经|都|快到|快|马上|眼看)\s*([零一二三四五六七八九十两0-9]{1,2})\s*点", ans):
         h = _cn2int(m.group(1))
@@ -91,17 +95,27 @@ def _bad_time_claims(ans: str, now_hour: int) -> list:
     return bad
 
 
-_USER_PAST_RE = re.compile(r"你(?:之前)?(?:那天|昨天|前两天|前几天)")
-_PAST_DAY_SLIP_RE = re.compile(r"(?:我那天|那天|昨天|前两天|前几天|之前那天)")
-_WEB_ANAPHORA_RE = re.compile(
-    r"(?:翻它|看它|点开它|读它|扫到它|翻的时候|看的时候|点开的时候|读的时候|扫到的时候|那页|这页|这个项目|这个仓库|这份\s*README|这篇\s*README|README)",
+_USER_PAST_RE = re.compile(
+    r"(?:你(?:之前)?(?:那天|昨天|前两天|前几天)|\byou\s+(?:said|mentioned)\s+(?:yesterday|the other day)\b)",
     re.I,
 )
-_WEB_FAIL_CTX_RE = re.compile(r"(?:打不开|没打开|连不上|进不去|没看成|没刷出来|加载不出来|没出来)")
+_PAST_DAY_SLIP_RE = re.compile(
+    r"(?:我那天|那天|昨天|前两天|前几天|之前那天|\b(?:the other day|yesterday|a few days ago)\b)",
+    re.I,
+)
+_WEB_ANAPHORA_RE = re.compile(
+    r"(?:翻它|看它|点开它|读它|扫到它|翻的时候|看的时候|点开的时候|读的时候|扫到的时候"
+    r"|那页|这页|这个项目|这个仓库|这份\s*README|这篇\s*README|README|\b(?:that page|this repo|that repo|browsing it)\b)",
+    re.I,
+)
+_WEB_FAIL_CTX_RE = re.compile(
+    r"(?:打不开|没打开|连不上|进不去|没看成|没刷出来|加载不出来|没出来|\b(?:couldn't open|failed to load|unreachable)\b)",
+    re.I,
+)
 
 
 def _bad_today_web_time_claims(ans: str, today_web_keywords, used_web_this_turn: bool = False) -> list:
-    """检测是否把今天刚看过的网页说成「我那天/昨天/前两天」（窄范围防误伤）。"""
+    """Detect past-day slips (e.g. 'the other day' / 'yesterday') about a web page visited today."""
     if not ans or (not today_web_keywords and not used_web_this_turn):
         return []
     kws = [str(k).strip().lower() for k in (today_web_keywords or []) if str(k).strip()]
@@ -128,7 +142,7 @@ _EXEC_TOOLS = (
 )
 _WRITE_TOOLS = ("apply_edit", "write_file")
 _UNEXEC_MARKS = (
-    "【未执行】", "没有待批准", "已经挂了待批", "（要你点头）", "（运行模式限制）",
+    "[Restricted]", "【未执行】", "没有待批准", "已经挂了待批", "（要你点头）", "（运行模式限制）",
     "编号对不上", "没这个待批", "还没说", "没说同意", "沙箱没就位", "不敢跑", "被拦下了",
     "本次未写入", "这次没写", "缺参数", "编号格式不对",
 )
@@ -144,7 +158,9 @@ _START_COND_RE = re.compile(
 _WRITE_STRONG_RE = re.compile(
     r"(?:记进文件|写到文件|存入文件|保存到文件|写入文件|更新进文件|落盘了|已经落盘|改好了文件"
     r"|写进.{0,24}(?:文件|文档|规则|档案|\.(?:md|txt|py|json|yaml))"
-    r"|我(?:已|已经|刚|刚刚)?新建了.{0,20}(?:文件|文档|规则|档案|\.(?:md|txt|py|json|yaml)))"
+    r"|我(?:已|已经|刚|刚刚)?新建了.{0,20}(?:文件|文档|规则|档案|\.(?:md|txt|py|json|yaml))"
+    r"|\b(?:saved to disk|written to file|file updated)\b)",
+    re.I,
 )
 _WRITE_CTX_RE = re.compile(r"(?:文件|文档|落盘|\.(?:md|txt|py|json|yaml))")
 _WRITE_LOOSE_RE = re.compile(
@@ -154,12 +170,13 @@ _WRITE_LOOSE_RE = re.compile(
 _WRITE_COND_RE = re.compile(
     r"(还没写|没有写|没写进|没写成|没落盘|还没落盘|未写入|没有写入|不存在|还没存在"
     r"|等你点头|你点头我就|你点头后|先给你看|给你过一眼|只是提案|生成了提案|先提了.{0,4}提案"
-    r"|待批|只是草稿|还是草稿|草稿阶段|先不写|我不写)"
+    r"|待批|只是草稿|还是草稿|草稿阶段|先不写|我不写|\b(?:not saved yet|pending approval|draft only)\b)",
+    re.I,
 )
 
 
 def _claims_file_write(text: str, trace) -> bool:
-    """判断回复是否宣称已把内容落盘写入文件（两档判定，防日常闲聊与记忆保存误伤）。"""
+    """Two-tier check for file-write claims (avoids false positives on casual chat)."""
     if _WRITE_COND_RE.search(text):
         return False
     if _WRITE_STRONG_RE.search(text):
@@ -173,30 +190,34 @@ _REMIND_CLAIM_RE = re.compile(
     r"|(?:(?:提醒|闹钟).{0,10}(?:已经|已|帮你|给你)?(?:定好|排好|排上|设好|约好))"
     r"|(?:到点(?:前)?(?:我会|会|就|再)?(?:喊你|叫你|提醒你|发消息(?:喊|叫|提醒)你|通知你))"
     r"|(?:(?:今晚|明早|明天|后天|每天|每周[一二三四五六日天]?|半个?小时以?后|\d{1,3}\s*分钟?以?后|\d{1,2}\s*[:：点]\s*\d{0,2})"
-    r".{0,10}(?:(?:准点|按时|我会|会|就)?(?:喊你一声|叫你一声|准点叫你|准点喊你|提醒你|发消息(?:喊|叫|提醒)你))))"
+    r".{0,10}(?:(?:准点|按时|我会|会|就)?(?:喊你一声|叫你一声|准点叫你|准点喊你|提醒你|发消息(?:喊|叫|提醒)你)))"
+    r"|\b(?:reminder is set|i'?ve set a reminder|scheduled a reminder)\b)",
+    re.I,
 )
 _REMIND_TASK_ONLY_RE = re.compile(r"(?:定好了?|排好了?|排上了?|约好了?).{0,8}任务\s*#?\d+")
-_REMIND_Q_RE = re.compile(r"提醒|喊我|叫我|闹钟")
+_REMIND_Q_RE = re.compile(r"提醒|喊我|叫我|闹钟|\bremind\b", re.I)
 _REMIND_COND_RE = re.compile(
     r"(还没定|没有定|没定好|没定上|没定成|没排上|排不了|定不了|没创建|还没创建|看不到提醒|没有提醒工具"
-    r"|要不要我|需要我|让我定|如果你要|你让我|已经取消|取消了|之前定过|早就定过|昨天定过|昨晚定过|上次定过)"
+    r"|要不要我|需要我|让我定|如果你要|你让我|已经取消|取消了|之前定过|早就定过|昨天定过|昨晚定过|上次定过"
+    r"|\b(?:not set yet|cancelled|failed to set)\b)",
+    re.I,
 )
-_REMIND_OK_MARKS = ("已定好提醒", "已修改提醒", "已添加提醒", "这条提醒已经定过了")
+_REMIND_OK_MARKS = ("已定好提醒", "已修改提醒", "已添加提醒", "这条提醒已经定过了", "Added reminder #")
 
 
 def _tool_succeeded(t: dict) -> bool:
-    """工具返回是否成功；有 status 时只信 status=ok，旧格式回退文案判断。"""
+    """Prefer structured `status == 'ok'` from ToolResult; fall back to legacy text checks."""
     st = t.get("status")
     if st is not None:
         return st == "ok"
     res = str(t.get("result") or "")
     if any(m in res for m in _UNEXEC_MARKS):
         return False
-    return not res.startswith(("工具出错了", "跑失败了", "越界了", "（运行模式限制）"))
+    return not res.startswith(("工具出错了", "跑失败了", "越界了", "（运行模式限制）", "[Restricted]"))
 
 
 def _has_real_remind(trace) -> bool:
-    """按本轮最后有效状态判定：优先消费 ToolResult 结构化 effect/target_id，旧格式回退文案。"""
+    """Compute final net active reminder state across the turn (scheduled minus cancelled)."""
     active = set()
     for t in (trace or []):
         if not isinstance(t, dict) or str(t.get("name") or "") != "remind":
@@ -219,7 +240,7 @@ def _has_real_remind(trace) -> bool:
         if act in ("list", "cancel"):
             if act == "cancel" and _tool_succeeded(t):
                 res = str(t.get("result") or "")
-                if "已取消提醒" in res or res.startswith("已取消"):
+                if "已取消提醒" in res or res.startswith(("已取消", "Cancelled")):
                     m = re.search(r"#(\d+)", res)
                     if m:
                         active.discard(m.group(1))
@@ -236,12 +257,10 @@ def _has_real_remind(trace) -> bool:
 
 
 def _has_self_schedule_only(trace) -> bool:
-    """本轮是否调用了 self_schedule 但没有真正建 remind。"""
     return any(isinstance(t, dict) and str(t.get("name") or "") == "self_schedule" for t in (trace or []))
 
 
 def _claims_remind_set(text: str, q: str = "") -> bool:
-    """判断回复是否宣称已定好准点提醒或承诺到点喊用户。"""
     if _REMIND_COND_RE.search(text):
         return False
     if _REMIND_CLAIM_RE.search(text):
@@ -298,7 +317,7 @@ def _same_target(a: str, b: str) -> bool:
 
 
 def _write_claim_ok(text: str, trace) -> bool:
-    """按目标匹配写盘结果：A 成功不能给 B 失败背书。"""
+    """Match claimed file paths against verified write receipts."""
     ok_targets, bad_targets = _write_targets(trace)
     claimed = _claimed_write_paths(text)
     if claimed:
@@ -319,7 +338,6 @@ def _has_real_write(trace) -> bool:
 
 
 def _has_propose_only(trace) -> bool:
-    """本轮是否有 propose_edit 提案生成且没有成功写盘。"""
     for t in (trace or []):
         if not isinstance(t, dict) or str(t.get("name") or "") != "propose_edit":
             continue
@@ -335,7 +353,6 @@ def _has_propose_only(trace) -> bool:
 
 
 def _has_failed_write(trace) -> bool:
-    """本轮是否尝试过 apply_edit / write_file 但未成功。"""
     for t in (trace or []):
         if not isinstance(t, dict) or str(t.get("name") or "") not in _WRITE_TOOLS:
             continue
@@ -355,7 +372,6 @@ def _has_failed_write(trace) -> bool:
 
 
 def _has_real_execution(trace) -> bool:
-    """本轮 trace 中是否存在至少一条真正执行成功的动手类工具。"""
     for t in (trace or []):
         if not isinstance(t, dict) or str(t.get("name") or "") not in _EXEC_TOOLS:
             continue
@@ -391,15 +407,19 @@ def _has_pending_queued(trace) -> bool:
 
 _SEND_TOOLS = ("send_sticker", "notify_send", "wechat_send")
 _SEND_FAIL_CLAIM_RE = re.compile(
-    r"(?:现在|目前|这会儿|暂时|刚才)?(?:发不出去|发不了|没发出去|没能发出去|发不出)"
+    r"(?:(?:现在|目前|这会儿|暂时|刚才)?(?:发不出去|发不了|没发出去|没能发出去|发不出)"
+    r"|\b(?:can't send|couldn't send|failed to send|unable to send)\b)",
+    re.I,
 )
 _SEND_FAIL_COND_RE = re.compile(
-    r"(?:不是发不出去|不是发不了|已经发出去了|刚发出去了|发出去了|以前发不出去|之前发不出去|之前发不了|要是发不出去|如果发不出去)"
+    r"(?:不是发不出去|不是发不了|已经发出去了|刚发出去了|发出去了|以前发不出去|之前发不出去|之前发不了|要是发不出去|如果发不出去"
+    r"|\b(?:already sent|was sent|if it fails to send)\b)",
+    re.I,
 )
 
 
 def _sent_tools_conflict(text: str, trace) -> list:
-    """检测外发工具已确认 sent，但回复却声称发不出去的自相矛盾。"""
+    """Detect contradiction where an outbound send tool confirmed `sent` but reply claims it failed."""
     if not text or not _SEND_FAIL_CLAIM_RE.search(text) or _SEND_FAIL_COND_RE.search(text):
         return []
     last_state = {}
@@ -414,9 +434,9 @@ def _sent_tools_conflict(text: str, trace) -> list:
             last_state[name] = eff if _tool_succeeded(t) else "failed"
         else:
             res = str(t.get("result") or "")
-            if res.startswith("表情包发出去了：") or "已发送" in res:
+            if res.startswith("表情包发出去了：") or "已发送" in res or "sent" in res.lower():
                 last_state[name] = "sent"
-            elif "图先排着队" in res or "已排队" in res:
+            elif "排着队" in res or "queued" in res.lower():
                 last_state[name] = "queued"
             elif not _tool_succeeded(t) or res.startswith(("发图失败", "没发出去", "发送失败")):
                 last_state[name] = "failed"
@@ -426,7 +446,7 @@ def _sent_tools_conflict(text: str, trace) -> list:
 
 
 def _read_book_progress(trace) -> int:
-    """提取本轮 read_book 回执中的真实阅读章号（>0 表示本轮确实翻过书）。"""
+    """Extract verified chapter progress from `read_book` ToolResult receipts."""
     real = 0
     for t in (trace or []):
         if not isinstance(t, dict) or str(t.get("name") or "") != "read_book":
@@ -454,14 +474,14 @@ _LINK_EVIDENCE_TOOLS = {
 
 
 def _link_claims(text: str) -> list:
-    """回复里的 BV 号 / GitHub 仓库链接，返回 [(类型, 去重键, 展示名)]。"""
+    """Extract BV IDs and GitHub repo URLs mentioned in the reply."""
     out, seen = [], set()
     for m in _BV_RE.finditer(text or ""):
         raw = m.group(0)
         key = ("bv", raw)
         if key not in seen:
             seen.add(key)
-            out.append(("BV 号", key[1], raw))
+            out.append(("BV ID", key[1], raw))
     for m in _GH_RE.finditer(text or ""):
         owner = m.group(1).strip(".,;:!?)]}>").rstrip(".")
         repo = m.group(2).strip(".,;:!?)]}>").rstrip(".")
@@ -472,12 +492,12 @@ def _link_claims(text: str) -> list:
         key = ("github", ("github.com/%s/%s" % (owner, repo)).lower())
         if key not in seen:
             seen.add(key)
-            out.append(("GitHub 地址", key[1], "github.com/%s/%s" % (owner, repo)))
+            out.append(("GitHub URL", key[1], "github.com/%s/%s" % (owner, repo)))
     return out
 
 
 def _link_evidence(trace, q=""):
-    """可用来核对链接的本轮证据：只采信成功工具返回；返回 (BV集合, owner/repo集合)。"""
+    """Collect verified BV IDs and GitHub repos from successful tool outputs and user input."""
     parts = [str(q or "")]
     for t in (trace or []):
         if not isinstance(t, dict):
@@ -503,18 +523,20 @@ def _link_evidence(trace, q=""):
 
 
 def _factcheck(ans: str, trace, q: str = "") -> str:
-    """说话前的九道核对（消费 ToolResult 结构化回执）。
+    """Run 9 outbound verification checks consuming ToolResult receipts.
 
-      1. 凭据类：说"我看了/我查了/我读了"，但本轮没有对应工具；
-      2. 日期类：「还剩 N 天」配着「周X」按今天核算；
-      3. 状态类：看板为空却称没动/没开；
-      4. 写盘类：声称已写盘/保存，但本轮无成功写盘回执；
-      5. 开工类：声称正在提取/开跑，但本轮无成功执行回执；
-      6. 提醒类：声称定好了提醒，但本轮无有效 remind 创建回执；
-      7. 链接类：BV 号 / GitHub 地址必须出现在本轮证据或用户原话中；
-      8. 外发冲突：send_sticker / notify_send / wechat_send 已确认 sent，回复却称发不出去；
-      9. 阅读章节：本轮有 read_book 回执时，章节号必须与真实进度一致。
-    开关：XH_FACTCHECK=0 一键关掉。
+    Appends explicit `[Correction: ...]` notes instead of silently rewriting text:
+      1. Evidence claim without lookup tool
+      2. Weekday/countdown arithmetic mismatch
+      3. Empty board claimed as unstarted
+      4. File-write claim without verified write receipt
+      5. Execution-start claim without successful execution receipt
+      6. Reminder claim without active `remind` receipt
+      7. Fabricated GitHub/BV link not grounded in turn evidence or user prompt
+      8. Outbound-send contradiction (receipt confirms `sent`, reply claims failure)
+      9. Book-reading chapter mismatch against `read_book` receipt
+
+    Disable via `XH_FACTCHECK=0`.
     """
     if os.environ.get("XH_FACTCHECK") == "0":
         return ans
@@ -524,16 +546,16 @@ def _factcheck(ans: str, trace, q: str = "") -> str:
     notes = []
     tools = [str((t or {}).get("name") or "") for t in (trace or [])]
 
-    # 1. 凭据类
+    # 1. Evidence claim
     if re.search(r"我(看了|读过|读了|查了|翻过|翻到)(你的|你那份|那张|那个文件|日记|记录)", text):
         if not any(n in tools for n in (
             "read_file", "read_book", "read_doc", "recall",
             "search_memory", "look_image", "ocr_image",
             "watch_video", "video_frames", "grep", "glob",
         )):
-            notes.append("（更正：这一轮我没有真的去看/查，是我凭印象说的。）")
+            notes.append("[Correction: no file/log lookup tool was actually called this turn.]")
 
-    # 2. 日期类
+    # 2. Date arithmetic
     m = re.search(r"(还剩|还有)\s*([0-9一两三四五六七八九十]+)\s*天", text)
     w = re.search(r"周([一二三四五六日天])", text)
     if m and w:
@@ -547,16 +569,13 @@ def _factcheck(ans: str, trace, q: str = "") -> str:
             delta = (target - today) % 7
             if n >= 0 and delta != n:
                 notes.append(
-                    "（更正：今天是 %d月%d日 周%s，到周%s还有 %d 天，不是 %d 天。）"
-                    % (
-                        datetime.now().month, datetime.now().day,
-                        "一二三四五六日"[today], "一二三四五六日"[target], delta, n,
-                    )
+                    "[Correction: today is %02d-%02d; %d day(s) until target weekday, not %d.]"
+                    % (datetime.now().month, datetime.now().day, delta, n)
                 )
         except Exception:
             pass
 
-    # 3. 状态类
+    # 3. Board state
     try:
         if re.search(r"(一件没|还没开|没开工|都没动|看板上.{0,6}(空|没))", text):
             from companion import board as _B
@@ -564,69 +583,70 @@ def _factcheck(ans: str, trace, q: str = "") -> str:
             open_n = sum(1 for r in _c.execute("SELECT status FROM items").fetchall() if r[0] != "done")
             _c.close()
             if open_n == 0:
-                notes.append("（更正：任务表里那几件都已经做完了，没有在办的事。）")
+                notes.append("[Correction: all tasks on the board are already completed.]")
     except Exception:
         pass
 
-    # 4. 写盘类
+    # 4. File write
     write_flagged = False
     if _claims_file_write(text, trace):
         if not _write_claim_ok(text, trace):
             write_flagged = True
             if _has_failed_write(trace):
-                notes.append("（更正：刚才的写盘操作其实没有成功，文件还没真正写入磁盘，请别当成已经保存好了。）")
+                notes.append("[Correction: the file write did not succeed; nothing was saved to disk.]")
             elif _has_propose_only(trace):
-                notes.append("（更正：刚才只生成了改动提案，文件还没真正落盘；等你回「可以」确认并由 apply_edit 执行成功后才会写入。）")
+                notes.append("[Correction: only an edit proposal was created; disk write requires confirmation + apply_edit.]")
             else:
-                notes.append("（更正：这一轮其实还没有真正把内容写入文件——目前尚未落盘，需要生成提案并确认写入。）")
+                notes.append("[Correction: no file write tool succeeded this turn; nothing has been written to disk.]")
 
-    # 5. 开工类
+    # 5. Execution start
     if not write_flagged and _START_CLAIM_RE.search(text) and not _START_COND_RE.search(text):
         if not _has_real_execution(trace):
             if _has_pending_queued(trace):
-                notes.append("（更正：刚才的命令只是挂进了待批，还没真正开跑；等你回「可以」确认后才会执行。）")
+                notes.append("[Correction: the command is only queued for approval and has not started running.]")
             else:
-                notes.append("（更正：刚才其实还没有任何命令或任务真正跑起来——没有执行成功记录，先别等，我把具体步骤挂好等你确认再跑。）")
+                notes.append("[Correction: no command or execution tool actually ran successfully this turn.]")
 
-    # 6. 提醒类
+    # 6. Reminder scheduling
     if _claims_remind_set(text, q):
         if not _has_real_remind(trace):
             if _has_self_schedule_only(trace):
-                notes.append("（更正：刚才只排了后台自约任务，并没有真正创建定时提醒，到点不会主动通知你；必须用 remind 工具才算定好准点提醒。）")
+                notes.append("[Correction: only a background self-schedule was created, not a real user reminder.]")
             else:
-                notes.append("（更正：这一轮并没有真正创建定时提醒任务——系统里目前还没为你排上这条准点提醒，请别以为已经定好了。）")
+                notes.append("[Correction: no reminder was actually scheduled in the task store this turn.]")
 
-    # 7. 链接类
+    # 7. Links
     claims = _link_claims(text)
     if claims:
         bvs, ghs = _link_evidence(trace, q)
         bad_links = []
         for kind, key, shown in claims:
-            if kind in ("bv", "BV 号") and key not in bvs:
+            if kind in ("bv", "BV ID") and key not in bvs:
                 bad_links.append(shown)
             elif kind.lower().startswith("github") and key not in ghs:
                 bad_links.append(shown)
         if bad_links:
             notes.append(
-                "（更正：刚才提到的链接（%s）没有在本轮查到的记录或资料里出现过，像是自己编的；"
-                "没存下链接就直说「没存下链接」，别照着猜的地址去找。）" % "、".join(bad_links[:3])
+                "[Correction: link(s) (%s) did not appear in any verified tool output or user message this turn.]"
+                % ", ".join(bad_links[:3])
             )
 
-    # 8. 外发结果冲突
+    # 8. Outbound-send contradiction
     sent_conflicts = _sent_tools_conflict(text, trace)
     if sent_conflicts:
         if "send_sticker" in sent_conflicts:
-            notes.append("（更正：这一轮其实已经成功把表情包发出去了，并不是没发出去。）")
+            notes.append("[Correction: send_sticker actually succeeded (effect=sent) this turn.]")
         if "notify_send" in sent_conflicts or "wechat_send" in sent_conflicts:
-            notes.append("（更正：这一轮外发消息其实已经成功发出去了，并不是没发出去。）")
+            notes.append("[Correction: outbound message actually succeeded (effect=sent) this turn.]")
 
-    # 9. 阅读章节核对
+    # 9. Book-reading chapter grounding
     real_ch = _read_book_progress(trace)
     if real_ch > 0:
         bad_chs = _bad_chapter_claims(text, real_ch)
         if bad_chs:
             notes.append(
-                "（更正：这一轮实际翻到第 %d 章，不是第 %d 章。）" % (real_ch, bad_chs[0][1])
+                "[Correction: verified reading progress is chapter %d, not chapter %d.]"
+                % (real_ch, bad_chs[0][1])
             )
 
     if not notes:

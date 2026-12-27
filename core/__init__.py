@@ -1,1 +1,1 @@
-"""hua-seed（花种）核心护栏与基础设施包。"""
+"""hua-seed core guardrails and infrastructure modules."""

@@ -1,8 +1,8 @@
-"""hua-seed（花种）轻量 SQLite 任务调度器。
+"""hua-seed lightweight SQLite task scheduler.
 
-支持三种任务：`remind`（到点通过统一 notifier 通知）、`think`（app.py think）、
-`surf`（app.py surf）。每次执行检查退出码；失败写入 failed / last_fail 并通知，
-绝不把失败静默标成 done。所有时间使用 UTC+8，存储为 ISO 字符串。
+Supports three actions: `remind` (delivers via unified notifier), `think` (`app.py think`),
+and `surf` (`app.py surf`). Checks exit codes on every run; records `failed` / `last_fail`
+and notifies on failure — never silently marks failed tasks as `done`.
 """
 from __future__ import annotations
 
@@ -13,7 +13,6 @@ import sqlite3
 import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 from typing import Optional
 
 from core import config, state_io
@@ -60,11 +59,11 @@ def connect() -> sqlite3.Connection:
 
 
 def parse_when(when: str, *, base: Optional[datetime] = None) -> datetime:
-    """解析提醒时间：YYYY-MM-DD HH:MM / ISO / HH:MM（今天，过点则明天）/ +30m / +2h。"""
+    """Parse reminder timestamps: YYYY-MM-DD HH:MM / ISO / HH:MM / +30m / +2h."""
     raw = str(when or "").strip()
     cur = base or now()
     if not raw:
-        raise ValueError("缺少提醒时间")
+        raise ValueError("missing reminder time")
     m = re.fullmatch(r"\+(\d+)\s*([mhd])", raw, re.I)
     if m:
         n, unit = int(m.group(1)), m.group(2).lower()
@@ -80,8 +79,6 @@ def parse_when(when: str, *, base: Optional[datetime] = None) -> datetime:
             if fmt == "%m-%d %H:%M":
                 dt = dt.replace(year=cur.year)
             dt = dt.replace(tzinfo=CST)
-            if fmt == "%Y-%m-%d %H:%M" and dt < cur - timedelta(minutes=1):
-                return dt
             return dt
         except ValueError:
             continue
@@ -91,7 +88,7 @@ def parse_when(when: str, *, base: Optional[datetime] = None) -> datetime:
         if dt <= cur:
             dt += timedelta(days=1)
         return dt
-    raise ValueError("时间格式看不懂：%s（可用 YYYY-MM-DD HH:MM、HH:MM、+30m）" % raw)
+    raise ValueError("unrecognized time format: %s (use YYYY-MM-DD HH:MM, HH:MM, or +30m)" % raw)
 
 
 def _parse_repeat(rule: str) -> tuple:
@@ -99,16 +96,16 @@ def _parse_repeat(rule: str) -> tuple:
     if not r:
         return ("", 0, 0, 0)
     m = re.fullmatch(r"daily:(\d{1,2}):(\d{2})", r)
-    if m and 0 <= int(m.group(1)) <= 23 and 00 <= int(m.group(2)) <= 59:
+    if m and 0 <= int(m.group(1)) <= 23 and 0 <= int(m.group(2)) <= 59:
         return ("daily", 0, int(m.group(1)), int(m.group(2)))
     m = re.fullmatch(r"weekly:([1-7]):(\d{1,2}):(\d{2})", r)
     if m and 0 <= int(m.group(2)) <= 23 and 0 <= int(m.group(3)) <= 59:
         return ("weekly", int(m.group(1)), int(m.group(2)), int(m.group(3)))
-    raise ValueError("repeat 只支持空、daily:HH:MM、weekly:D:HH:MM")
+    raise ValueError("repeat supports empty, daily:HH:MM, or weekly:D:HH:MM")
 
 
 def next_due(row, after: Optional[datetime] = None) -> Optional[str]:
-    """计算周期任务的下一次时间；一次性任务返回 None。"""
+    """Compute the next due ISO timestamp for recurring tasks, or None for one-offs."""
     kind, dow, hh, mm = _parse_repeat(str(row["repeat_rule"] or ""))
     if not kind:
         return None
@@ -134,13 +131,20 @@ def next_due(row, after: Optional[datetime] = None) -> Optional[str]:
     return iso(nxt)
 
 
-def add(title: str, when: str = "", *, action: str = "remind", payload: dict | str = None,
-        repeat: str = "", due_at: Optional[str] = None) -> int:
-    """新增一条任务，返回 id。when 或 due_at 至少给一个。"""
+def add(
+    title: str,
+    when: str = "",
+    *,
+    action: str = "remind",
+    payload: dict | str = None,
+    repeat: str = "",
+    due_at: Optional[str] = None,
+) -> int:
+    """Create a pending task and return its row ID."""
     if action not in ACTIONS:
-        raise ValueError("action 只支持：%s" % " / ".join(ACTIONS))
+        raise ValueError("action must be one of: %s" % " / ".join(ACTIONS))
     if not str(title or "").strip():
-        raise ValueError("标题不能为空")
+        raise ValueError("title cannot be empty")
     _parse_repeat(repeat)
     dt = datetime.fromisoformat(due_at) if due_at else parse_when(when)
     if dt.tzinfo is None:
@@ -180,8 +184,10 @@ def list_tasks(status: str = "pending") -> list:
 def cancel(task_id: int) -> bool:
     conn = connect()
     try:
-        cur = conn.execute("UPDATE tasks SET status='cancelled', note='已取消' WHERE id=? AND status='pending'",
-                           (int(task_id),))
+        cur = conn.execute(
+            "UPDATE tasks SET status='cancelled', note='cancelled' WHERE id=? AND status='pending'",
+            (int(task_id),),
+        )
         conn.commit()
         return cur.rowcount > 0
     finally:
@@ -190,14 +196,16 @@ def cancel(task_id: int) -> bool:
 
 def _notify_fail(task: dict, reason: str) -> None:
     try:
-        notifier.send("任务失败 #%s：%s\n%s" % (task.get("id"), task.get("title"), reason[:300]),
-                      channel="guardian")
+        notifier.send(
+            "Task failed #%s: %s\n%s" % (task.get("id"), task.get("title"), reason[:300]),
+            channel="guardian",
+        )
     except Exception:
         pass
 
 
 def _finish(row: dict, ok: bool, note: str = "") -> None:
-    reason = " ".join(str(note or "未知错误").split())[:200]
+    reason = " ".join(str(note or "unknown error").split())[:200]
     nd = next_due(row) if ok or str(row.get("repeat_rule") or "").strip() else None
     conn = connect()
     try:
@@ -209,8 +217,7 @@ def _finish(row: dict, ok: bool, note: str = "") -> None:
         else:
             conn.execute(
                 "UPDATE tasks SET status=?, last_run=?, note=? WHERE id=?",
-                ("done" if ok else "failed", iso(now()),
-                 "" if ok else ("fail:" + reason), int(row["id"])),
+                ("done" if ok else "failed", iso(now()), "" if ok else ("fail:" + reason), int(row["id"])),
             )
         conn.commit()
     finally:
@@ -218,7 +225,7 @@ def _finish(row: dict, ok: bool, note: str = "") -> None:
 
 
 def fire(row: dict) -> tuple[bool, str]:
-    """真正执行一条任务；返回 (ok, detail)。失败不抛给调度循环。"""
+    """Execute a single task and return `(ok, detail)` without raising into the scheduler loop."""
     action = str(row.get("action") or "")
     if action == "remind":
         try:
@@ -235,9 +242,13 @@ def fire(row: dict) -> tuple[bool, str]:
         return True, detail
     if action in ("think", "surf"):
         try:
-            r = subprocess.run([sys.executable, str(ROOT / "app.py"), action],
-                               cwd=ROOT, capture_output=True, text=True,
-                               timeout=180 if action == "think" else 300)
+            r = subprocess.run(
+                [sys.executable, str(ROOT / "app.py"), action],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+                timeout=180 if action == "think" else 300,
+            )
             out = ((r.stdout or "") + (r.stderr or "")).strip()
             if r.returncode != 0:
                 detail = (r.stderr or r.stdout or ("exit %s" % r.returncode)).strip()[:200]
@@ -251,19 +262,24 @@ def fire(row: dict) -> tuple[bool, str]:
             _finish(row, False, detail)
             _notify_fail(row, detail)
             return False, detail
-    detail = "不支持的 action：%s" % action
+    detail = "unsupported action: %s" % action
     _finish(row, False, detail)
     _notify_fail(row, detail)
     return False, detail
 
 
 def tick(limit: int = 20) -> list:
-    """执行所有到期 pending 任务，返回 [(id, ok, detail)]。"""
+    """Execute all due pending tasks, returning `[(id, ok, detail)]`."""
     cur = now()
     conn = connect()
     try:
-        rows = [dict(r) for r in conn.execute(
-            "SELECT * FROM tasks WHERE status='pending' ORDER BY due_at,id LIMIT ?", (int(limit),)).fetchall()]
+        rows = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM tasks WHERE status='pending' ORDER BY due_at,id LIMIT ?",
+                (int(limit),),
+            ).fetchall()
+        ]
     finally:
         conn.close()
     results = []
@@ -282,7 +298,7 @@ def tick(limit: int = 20) -> list:
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description="hua-seed 轻量任务调度器")
+    ap = argparse.ArgumentParser(description="hua-seed lightweight task scheduler")
     sub = ap.add_subparsers(dest="cmd", required=True)
     p_add = sub.add_parser("add")
     p_add.add_argument("title")
@@ -297,12 +313,12 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
     if a.cmd == "add":
         tid = add(a.title, a.at, action=a.action, payload={"text": a.text or a.title}, repeat=a.repeat)
-        print("已添加任务 #%d" % tid)
+        print("Added task #%d" % tid)
     elif a.cmd == "list":
         for t in list_tasks():
             print("#%s [%s] %s · %s · %s" % (t["id"], t["action"], t["due_at"], t["title"], t["repeat_rule"]))
     elif a.cmd == "cancel":
-        print("已取消" if cancel(a.id) else "没有找到可取消的任务")
+        print("Cancelled" if cancel(a.id) else "No matching pending task found")
     else:
         for tid, ok, detail in tick():
             print("#%s %s %s" % (tid, "ok" if ok else "FAILED", detail))

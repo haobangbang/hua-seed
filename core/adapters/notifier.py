@@ -1,16 +1,15 @@
-"""hua-seed 统一通知通道适配器。
+"""hua-seed unified notification adapter.
 
-彻底解耦具体即时通讯插件：
-- 默认 `cli` 模式：打印到控制台并追加写入 `data/outbox.jsonl`；
-- 可选 `webhook` 模式：经 `core.netguard` 安全校验后 POST JSON 到自定义地址；
-- 使用者可在此接入 Telegram / 飞书 / 微信 / Discord 等自定义适配器。
+Decouples delivery from any proprietary chat client:
+- Default `cli` mode: appends to `data/outbox.jsonl`;
+- Optional `webhook` mode: validates URL via `core.netguard` and POSTs JSON;
+- Extend here for Telegram, Discord, Slack, or custom channels.
 """
 from __future__ import annotations
 
 import json
 import urllib.request
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 
 from core import config, netguard
 
@@ -32,20 +31,20 @@ def _record_outbox(channel: str, text: str, meta: dict | None = None) -> None:
 
 
 def send(text: str, *, channel: str = "proactive", meta: dict | None = None) -> tuple[bool, str]:
-    """投递一条消息，返回 `(ok, detail)`。"""
+    """Deliver a notification and return `(ok, detail)`."""
     msg = (text or "").strip()
     if not msg:
-        return False, "消息为空"
+        return False, "empty message"
     cfg = config.load_config().get("notifier") or {}
     mode = str(cfg.get("mode") or "cli").lower()
 
     if mode == "webhook":
         url = str(cfg.get("webhook_url") or "").strip()
         if not url:
-            return False, "未配置 notifier.webhook_url"
+            return False, "notifier.webhook_url is not configured"
         ok, why, _info = netguard.check_url(url)
         if not ok:
-            return False, "webhook 地址被安全策略拦截：" + why
+            return False, "webhook URL blocked by netguard: " + why
         payload = json.dumps({"channel": channel, "text": msg, "meta": meta or {}}, ensure_ascii=False).encode("utf-8")
         req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
         try:
@@ -53,7 +52,7 @@ def send(text: str, *, channel: str = "proactive", meta: dict | None = None) -> 
                 _record_outbox(channel, msg, meta={"mode": "webhook", "status": resp.status})
                 return True, f"webhook HTTP {resp.status}"
         except Exception as e:
-            return False, f"webhook 发送失败：{e}"
+            return False, f"webhook failed: {e}"
 
     _record_outbox(channel, msg, meta={"mode": "cli", **(meta or {})})
-    return True, "已写入 outbox.jsonl"
+    return True, "written to outbox.jsonl"

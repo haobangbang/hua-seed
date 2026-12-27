@@ -1,17 +1,10 @@
 #!/usr/bin/env python3
-"""记忆分域：她的记忆里，「人与伙伴的关系记忆」和「工程运维日志」不是一类东西。
+"""Memory domain isolation: separate relationship memories from engineering/ops logs.
 
-真实运行教训：工程运维/评审日志若混进对话记忆，会污染 AI 伙伴的自我认知
-开发任务被写进每轮注入的工作记忆摘要。她的自我认知里混着运维日志。
-
-规则：
-- `relation`（默认）：主人、他的活、你们的约定、她的脾气与毛病 —— 进提示词
-- `system`：运维助手的运维 / 代码评审 / commit / 版本号 / 实现细节 —— **永不进提示词**，
-  原文归档到 `data/system_events.jsonl`，想查的时候有人能查，她看不见
-- 计划里还留了一个 `ops`（她干活用的工具与项目），等有稳定判据再加，现在一律 relation
-
-注意：**提到「运维助手」不算串味**——"讨论某个助手的名字"是正经记忆；
-串味是运维工单跑进她的人格（评审、落盘、版本号、实现细节）。
+Domains:
+- `relation` (default): user preferences, shared context, commitments -> injected into prompts.
+- `system`: code reviews, commits, ticket IDs, ops diagnostics -> archived to
+  `data/system_events.jsonl` and excluded from prompts.
 """
 from __future__ import annotations
 
@@ -23,21 +16,18 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 EVENTS = ROOT / "data" / "system_events.jsonl"
 
-# 出现这些就当成运维助手的运维/评审/代码文件内容（2026-12-22 收窄）。
-# 不再把 readme/脚本/接口/部署/提示词/token/gpu/缓存/数据库等通用技术词当串味：
-# 她分享开源项目、AI 技术趣闻时，这些词都可能正常出现。
-DEV = ["commit", "compact", "版本号", "代码评审", "二审", "data/compact",
-       ".py", "server.py", "pytest", "重构", "migration", "函数签名",
-       "评审意见", "改完这版", "评审单",
-       "run_cmd", "run_python", "backfill", "wal", "安全闸", "系统提示词",
-       "提示词里", "天记", "告警"]
-# 常见工单编号示例：1025-001329
+# Ops/code-review indicators (intentionally excludes general tech terms like README/GPU/token/API)
+DEV = [
+    "commit", "compact", "版本号", "代码评审", "二审", "data/compact",
+    ".py", "server.py", "pytest", "重构", "migration", "函数签名",
+    "评审意见", "改完这版", "评审单", "code review", "pull request",
+    "run_cmd", "run_python", "backfill", "wal", "安全闸", "系统提示词",
+    "提示词里", "天记", "告警",
+]
 CODE_ID = re.compile(r"\d{4}-\d{6}")
 
 TIME_RE = re.compile(r"(今天|现在|目前)[^。；\n]{0,8}\d{1,2}[:：]\d{2}|该说(早安|晚安|上午好)")
-# 2026-11-29：相对时间词进「要点」会过时——11-27 的「今天去示例城市」到 11-29 还被当成今天。
-REL_RE = re.compile(r"(今天|昨天|昨晚|明天|今早|今晚|明早|上午|下午|中午|晚上)")
-
+REL_RE = re.compile(r"(今天|昨天|昨晚|明天|今早|今晚|明早|上午|下午|中午|晚上|\b(?:today|tonight|tomorrow|yesterday)\b)", re.I)
 
 
 def _custom_dev_words() -> list:
@@ -51,8 +41,9 @@ def _custom_dev_words() -> list:
     except Exception:
         return []
 
+
 def system_hit(text: str) -> str:
-    """返回命中的运维特征词/单号；没有命中返回空串。"""
+    """Return the matched ops keyword or ticket ID, or empty string if clean."""
     t = (text or "").lower()
     if not t:
         return ""
@@ -69,13 +60,13 @@ def is_system(text: str) -> bool:
 
 
 def classify(text: str, source: str = "") -> str:
-    """给一条记忆定域。"""
+    """Classify a memory record as 'system' or 'relation'."""
     return "system" if (is_system(text) or is_system(source)) else "relation"
 
 
 _ALLOWED_ORDERS = frozenset({"id DESC", "id ASC", "importance DESC", "importance DESC, id"})
-_EXPIRED_REL_RE = re.compile(r"(今晚|今天|明天|明晚|今早|昨晚|明早|这会儿|待会儿|马上)")
-_DURABLE_TIME_RE = re.compile(r"(每天|每周|每月|每年|以后|长期|一直|永远|作罢|已完结|不再提)")
+_EXPIRED_REL_RE = re.compile(r"(今晚|今天|明天|明晚|今早|昨晚|明早|这会儿|待会儿|马上|\b(?:tonight|today|tomorrow)\b)", re.I)
+_DURABLE_TIME_RE = re.compile(r"(每天|每周|每月|每年|以后|长期|一直|永远|作罢|已完结|不再提|\b(?:daily|weekly|monthly|always|cancelled)\b)", re.I)
 _DATE_PREFIX_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})")
 
 
@@ -88,12 +79,12 @@ def query_relation_texts(
     skip_expired_relative_days: int = 0,
     now_dt=None,
 ) -> list:
-    """只读查询非 system 域记忆文本（供检索回退与 thinker 共用）。
+    """Read-only query for non-system memories with optional date prefix and stale-promise filtering.
 
-    1. 有 domain 列时在 SQL 层直接排除 domain='system'；
-    2. 无论新老库，取回后均再过一遍 classify(text, source) != 'system'；
-    3. include_date=True 时在文本前加 [YYYY-MM-DD] 日期前缀；
-    4. skip_expired_relative_days > 0 时跳过已过期的一次性相对时间承诺。
+    1. Filters `domain <> 'system'` in SQL when the `domain` column exists;
+    2. Always re-checks `classify(text, source) != 'system'` in Python (safe on legacy DBs);
+    3. Prepends `[YYYY-MM-DD]` when `include_date=True`;
+    4. Skips expired one-off relative-time commitments older than `skip_expired_relative_days`.
     """
     import sqlite3
     from datetime import date, datetime
@@ -162,7 +153,7 @@ def query_relation_texts(
 
 
 def ensure_column(conn) -> bool:
-    """老库补 domain 列。返回是不是这次补的。"""
+    """Add `domain` column to legacy `memories` tables if missing."""
     try:
         cols = [r[1] for r in conn.execute("PRAGMA table_info(memories)")]
         if "domain" not in cols:
@@ -175,7 +166,7 @@ def ensure_column(conn) -> bool:
 
 
 def archive(text: str, kind: str = "system_event", extra: dict | None = None) -> None:
-    """把不该进她人格的东西留在看得见的地方（不是删，是挪走）。"""
+    """Append an ops/system item to `data/system_events.jsonl`."""
     EVENTS.parent.mkdir(parents=True, exist_ok=True)
     rec = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S"), "kind": kind, "text": str(text)[:400]}
     if extra:
@@ -185,7 +176,7 @@ def archive(text: str, kind: str = "system_event", extra: dict | None = None) ->
 
 
 def archive_system(text: str, source: str = "", extra: dict | None = None) -> None:
-    """把系统域记忆写入归档日志（不进入关系记忆库）。"""
+    """Archive a system-domain memory outside the relationship DB."""
     meta = {"source": source} if source else {}
     if extra:
         meta.update(extra)
@@ -193,7 +184,7 @@ def archive_system(text: str, source: str = "", extra: dict | None = None) -> No
 
 
 def clean_turns(turns):
-    """喂给工作记忆摘要之前：把讲运维/代码的整轮丢掉。返回 (留下的, 丢了几条)。"""
+    """Drop ops/code-review turns before summarizing working memory."""
     keep, dropped = [], 0
     drop_next = False
     for role, text in turns:
@@ -204,14 +195,14 @@ def clean_turns(turns):
         drop_next = False
         if is_system(text):
             dropped += 1
-            drop_next = True          # 它的助手回复也一起丢，别留半截
+            drop_next = True
             continue
         keep.append((role, text))
     return keep, dropped
 
 
 def clean_facts(facts):
-    """模型写完要点之后再筛一遍：运维内容和会过时的时间点都不要。返回 (留下的, 丢了几条)。"""
+    """Filter out ops facts and transient relative-time statements from extracted bullets."""
     keep, dropped = [], 0
     for f in facts or []:
         if is_system(f) or TIME_RE.search(f or "") or REL_RE.search(f or ""):
@@ -227,8 +218,9 @@ def stats() -> dict:
     try:
         c = sqlite3.connect(ROOT / "data" / "memory.db")
         ensure_column(c)
-        for d, n in c.execute("SELECT coalesce(domain,'relation'), count(*) FROM memories "
-                              "WHERE merged_into IS NULL GROUP BY 1"):
+        for d, n in c.execute(
+            "SELECT coalesce(domain,'relation'), count(*) FROM memories WHERE merged_into IS NULL GROUP BY 1"
+        ):
             out[d] = n
         c.close()
     except Exception as e:
@@ -241,22 +233,21 @@ if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "stats":
         print(stats())
     elif len(sys.argv) > 2 and sys.argv[1] == "set":
-        # 手动改一条记忆的域：python3 memdomain.py set 158 relation
         import sqlite3
         c = sqlite3.connect(ROOT / "data" / "memory.db")
         ensure_column(c)
         c.execute("UPDATE memories SET domain=? WHERE id=?", (sys.argv[3], int(sys.argv[2])))
         c.commit()
-        print("记忆 %s → %s" % (sys.argv[2], sys.argv[3]))
+        print("Memory #%s -> %s" % (sys.argv[2], sys.argv[3]))
     elif len(sys.argv) > 1 and sys.argv[1] == "system":
         import sqlite3
         c = sqlite3.connect(ROOT / "data" / "memory.db")
         ensure_column(c)
-        for i, t in c.execute("SELECT id, substr(text,1,80) FROM memories "
-                              "WHERE domain='system' AND merged_into IS NULL ORDER BY id"):
+        for i, t in c.execute(
+            "SELECT id, substr(text,1,80) FROM memories WHERE domain='system' AND merged_into IS NULL ORDER BY id"
+        ):
             print("#%d %s" % (i, t))
     elif len(sys.argv) > 1 and sys.argv[1] == "tag":
-        # 存量重打标签
         import sqlite3
         c = sqlite3.connect(ROOT / "data" / "memory.db")
         ensure_column(c)
@@ -269,4 +260,4 @@ if __name__ == "__main__":
             c.execute("UPDATE memories SET domain=? WHERE id=?", (d, i))
         c.commit()
         c.close()
-        print("重打标签：%d 条，其中 system %d 条" % (len(rows), moved))
+        print("Retagged %d memories (%d marked as system)" % (len(rows), moved))

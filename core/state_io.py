@@ -1,12 +1,10 @@
 #!/usr/bin/env python3
-"""hua-seed（花种） · 并发安全的状态读写与 SQLite WAL 工具。
+"""hua-seed · Concurrency-safe state I/O and verified SQLite WAL helpers.
 
-为什么需要它：
-- 多进程（dashboard / pulse / guardian / autonomy 等）会同时读写 data/ 下的 JSON 状态文件；
-  直接 write_text 可能写出一半的残文件，先读后写也会丢失并发更新。
-- 多个进程同时连接同一个 SQLite 库，默认 DELETE 日志模式和 5 秒以下锁等待容易触发 database is locked。
-
-本模块只依赖 Python 标准库，兼容 Python 3.9+。
+Pure Python 3.9+ standard library:
+- Cross-process `fcntl.flock` locks around read-modify-write JSON updates;
+- Atomic temp-file + fsync + os.replace writes;
+- Strict SQLite PRAGMA verification (`journal_mode=WAL`, `busy_timeout >= timeout_ms`).
 """
 import fcntl
 import json
@@ -20,7 +18,7 @@ from typing import Any, Callable, Iterator, Optional, Union
 
 @contextmanager
 def file_lock(path: Union[str, Path]) -> Iterator[None]:
-    """基于独立 .lock 文件的跨进程排他锁。"""
+    """Cross-process exclusive lock using an adjacent `.lock` file."""
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     lock_path = p.with_name(p.name + ".lock")
@@ -36,7 +34,7 @@ def file_lock(path: Union[str, Path]) -> Iterator[None]:
 
 
 def atomic_write_text(path: Union[str, Path], text: str, encoding: str = "utf-8") -> None:
-    """原子写文本：写入进程/线程隔离的临时文件后再 os.replace。"""
+    """Atomically write text via a PID/thread-isolated temp file and os.replace."""
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_name(f".{p.name}.tmp.{os.getpid()}.{threading.get_ident()}")
@@ -55,13 +53,13 @@ def atomic_write_text(path: Union[str, Path], text: str, encoding: str = "utf-8"
 
 
 def atomic_write_json(path: Union[str, Path], data: Any, indent: Optional[int] = 1) -> None:
-    """原子写 JSON 文件。"""
+    """Atomically write JSON data."""
     text = json.dumps(data, ensure_ascii=False, indent=indent)
     atomic_write_text(path, text)
 
 
 def load_json(path: Union[str, Path], default: Any) -> Any:
-    """安全读取 JSON；不存在或损坏时返回 default 的深拷贝或浅拷贝。"""
+    """Safely read JSON; return a shallow copy of `default` on missing/corrupt files."""
     p = Path(path)
     try:
         return json.loads(p.read_text("utf-8"))
@@ -79,7 +77,7 @@ def locked_update_json(
     default: Any,
     indent: Optional[int] = 1,
 ) -> Any:
-    """在跨进程文件锁内完成「读取 -> 更新 -> 原子写回」，防止并发覆盖。"""
+    """Perform read -> update -> atomic write inside a cross-process file lock."""
     p = Path(path)
     with file_lock(p):
         cur = load_json(p, default)
@@ -102,11 +100,11 @@ def _is_memory_db(conn: sqlite3.Connection) -> bool:
 
 
 def enable_wal(conn: sqlite3.Connection, timeout_ms: int = 5000, strict: bool = True) -> sqlite3.Connection:
-    """为 SQLite 连接开启 WAL 模式与忙等待超时，并读取校验实际生效值。
+    """Enable SQLite WAL mode and busy_timeout, verifying that both PRAGMAs took effect.
 
-    - 磁盘库要求 journal_mode 实际为 'wal'，内存库允许 'memory'；
-    - busy_timeout 要求实际生效值 >= timeout_ms；
-    - strict=True（默认）时任何异常或未生效均明确抛 RuntimeError，不再静默吞错。
+    - Disk DBs must report `journal_mode == 'wal'`; in-memory DBs may report `'memory'`.
+    - `busy_timeout` must be >= `timeout_ms`.
+    - When `strict=True` (default), raises `RuntimeError` instead of silently ignoring failures.
     """
     want_ms = max(0, int(timeout_ms))
     try:
@@ -124,19 +122,19 @@ def enable_wal(conn: sqlite3.Connection, timeout_ms: int = 5000, strict: bool = 
         ok_mode = (actual_mode == "wal") or (is_mem and actual_mode == "memory")
         ok_timeout = actual_ms >= want_ms
         if not (ok_mode and ok_timeout):
-            msg = f"SQLite PRAGMA 未生效：journal_mode={actual_mode!r}, busy_timeout={actual_ms} (期望 >= {want_ms})"
+            msg = f"SQLite PRAGMA did not take effect: journal_mode={actual_mode!r}, busy_timeout={actual_ms} (expected >= {want_ms})"
             if strict:
                 raise RuntimeError(msg)
     except Exception as e:
         if strict:
             if isinstance(e, RuntimeError):
                 raise
-            raise RuntimeError(f"启用 SQLite WAL/busy_timeout 失败：{e}") from e
+            raise RuntimeError(f"Failed to enable SQLite WAL/busy_timeout: {e}") from e
     return conn
 
 
 def connect_sqlite(path: Union[str, Path], timeout_ms: int = 5000) -> sqlite3.Connection:
-    """打开 SQLite 连接并启用 WAL / busy_timeout（hua-seed 统一的连接入口）。"""
+    """Open a SQLite connection with verified WAL mode and busy_timeout."""
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(p), timeout=max(0.1, int(timeout_ms) / 1000.0))

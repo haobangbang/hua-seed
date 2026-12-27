@@ -1,9 +1,8 @@
-"""hua-seed（花种）统一配置入口。
+"""hua-seed unified configuration loader.
 
-替代原代码中分散在各模块的私有配置文件读取逻辑：
-- 仅依赖 Python 标准库（若已安装 PyYAML 则完整解析 config.yaml / persona.yaml）；
-- 所有个人称呼、目录路径、预算与网络策略均在此收口，不写死在业务逻辑中；
-- API 密钥优先读取环境变量，其次读取根目录 `.env`。
+- Pure Python standard library (PyYAML is an optional enhancement for YAML files);
+- Centralizes names, paths, budgets, and network policies without hardcoding;
+- Secrets are read from environment variables first, then root `.env`.
 """
 from __future__ import annotations
 
@@ -15,8 +14,8 @@ from typing import Any, Dict
 ROOT = Path(__file__).resolve().parent.parent
 
 DEFAULT_CONFIG: Dict[str, Any] = {
-    "agent_name": "花种",
-    "user_name": "你",
+    "agent_name": "HuaSeed",
+    "user_name": "User",
     "paths": {
         "data_dir": "data",
         "notes_dir": "data/notes",
@@ -55,7 +54,7 @@ def _deep_merge(base: dict, override: dict) -> dict:
 
 
 def _load_dotenv(path: Path) -> Dict[str, str]:
-    """极简 .env 解析（不依赖 python-dotenv）。"""
+    """Minimal .env parser without external dependencies."""
     env: Dict[str, str] = {}
     if not path.exists():
         return env
@@ -72,7 +71,7 @@ def _load_dotenv(path: Path) -> Dict[str, str]:
 
 
 def _load_yaml_file(path: Path) -> dict:
-    """读取 YAML 文件；若未安装 PyYAML 则返回空字典并保持默认配置可用。"""
+    """Load a YAML file if PyYAML is installed; otherwise return empty dict."""
     if not path.exists():
         return {}
     try:
@@ -94,7 +93,7 @@ def _load_json_file(path: Path) -> dict:
 
 
 def load_config(root: Path | None = None) -> dict:
-    """读取 config.yaml（若不存在则回退 DEFAULT_CONFIG）。"""
+    """Load config.yaml (or config.json), falling back to DEFAULT_CONFIG."""
     base_dir = Path(root) if root else ROOT
     raw = _load_yaml_file(base_dir / "config.yaml")
     if not raw:
@@ -103,7 +102,7 @@ def load_config(root: Path | None = None) -> dict:
 
 
 def get_env(key: str, default: str = "", root: Path | None = None) -> str:
-    """优先读进程环境变量，其次读项目根目录 `.env`。"""
+    """Read process environment first, then root `.env`."""
     val = os.environ.get(key)
     if val is not None and str(val).strip() != "":
         return str(val).strip()
@@ -112,11 +111,11 @@ def get_env(key: str, default: str = "", root: Path | None = None) -> str:
 
 
 def agent_name() -> str:
-    return str(load_config().get("agent_name") or "花种")
+    return str(load_config().get("agent_name") or "HuaSeed")
 
 
 def user_name() -> str:
-    return str(load_config().get("user_name") or "你")
+    return str(load_config().get("user_name") or "User")
 
 
 def data_dir(root: Path | None = None) -> Path:
@@ -150,7 +149,7 @@ def journal_dir(root: Path | None = None) -> Path:
 
 
 def load_persona(root: Path | None = None) -> dict:
-    """优先读取 persona.yaml，不存在时回退 persona.example.yaml。"""
+    """Load persona.yaml if present, falling back to persona.example.yaml."""
     base_dir = Path(root) if root else ROOT
     data = _load_yaml_file(base_dir / "persona.yaml")
     if data:
