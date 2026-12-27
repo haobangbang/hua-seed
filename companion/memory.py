@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -23,6 +24,18 @@ memdb.install()
 CST = timezone(timedelta(hours=8))
 ROOT = Path(__file__).resolve().parent.parent
 DB = Path(os.environ.get("HS_DB") or (ROOT / "data" / "memory.db"))
+
+_TENTATIVE_RE = re.compile(r"(开玩笑|瞎说的|随便说说|假设|假如|如果以后)")
+
+
+def _char_dice(a: str, b: str) -> float:
+    ca = re.sub(r"[^\u4e00-\u9fffa-zA-Z0-9]", "", str(a or ""))
+    cb = re.sub(r"[^\u4e00-\u9fffa-zA-Z0-9]", "", str(b or ""))
+    if not ca or not cb:
+        return 0.0
+    ga = {ca} if len(ca) == 1 else {ca} | {ca[i:i + 2] for i in range(len(ca) - 1)}
+    gb = {cb} if len(cb) == 1 else {cb} | {cb[i:i + 2] for i in range(len(cb) - 1)}
+    return 2.0 * len(ga & gb) / (len(ga) + len(gb))
 
 
 def connect() -> sqlite3.Connection:
@@ -37,8 +50,40 @@ def connect() -> sqlite3.Connection:
             importance INTEGER DEFAULT 3,
             source TEXT DEFAULT 'chat',
             domain TEXT DEFAULT 'relation',
+            tags TEXT DEFAULT '',
+            layer TEXT DEFAULT 'long',
+            confidence REAL DEFAULT 1.0,
             created_at TEXT NOT NULL,
             merged_into INTEGER
+        )
+        """
+    )
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(memories)").fetchall()}
+    if "tags" not in cols:
+        conn.execute("ALTER TABLE memories ADD COLUMN tags TEXT DEFAULT ''")
+    if "layer" not in cols:
+        conn.execute("ALTER TABLE memories ADD COLUMN layer TEXT DEFAULT 'long'")
+    if "confidence" not in cols:
+        conn.execute("ALTER TABLE memories ADD COLUMN confidence REAL DEFAULT 1.0")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS recall_stats (
+            mid INTEGER PRIMARY KEY,
+            n INTEGER NOT NULL DEFAULT 0,
+            last TEXT NOT NULL DEFAULT ''
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS conflicts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            created_at TEXT NOT NULL,
+            a_id INTEGER NOT NULL,
+            b_id INTEGER NOT NULL,
+            similarity REAL NOT NULL,
+            status TEXT NOT NULL DEFAULT 'open',
+            note TEXT NOT NULL DEFAULT ''
         )
         """
     )
@@ -47,8 +92,16 @@ def connect() -> sqlite3.Connection:
     return conn
 
 
-def remember(text: str, *, kind: str = "note", importance: int = 3, source: str = "chat") -> Dict[str, object]:
-    """写入一条记忆，自动按 `memdomain` 分域防串味。"""
+def remember(
+    text: str,
+    *,
+    kind: str = "note",
+    importance: int = 3,
+    source: str = "chat",
+    tags: str = "",
+    layer: str = "long",
+) -> Dict[str, object]:
+    """写入一条记忆，自动按 `memdomain` 分域、玩笑/假设降权并检测偏好冲突。"""
     clean = (text or "").strip()
     if not clean:
         return {"ok": False, "error": "记忆内容为空"}
@@ -58,14 +111,52 @@ def remember(text: str, *, kind: str = "note", importance: int = 3, source: str 
         return {"ok": True, "domain": "system", "archived": True, "id": None}
     ts = datetime.now(CST).isoformat(timespec="seconds")
     imp = max(1, min(5, int(importance or 3)))
+    tag_list = [t.strip() for t in str(tags or "").split(",") if t.strip()]
+    eff_layer = str(layer or "long").strip().lower() or "long"
+    confidence = 1.0
+    if _TENTATIVE_RE.search(clean):
+        if eff_layer == "core":
+            eff_layer = "long"
+        confidence = 0.5
+        if "tentative" not in tag_list:
+            tag_list.append("tentative")
+    final_tags = ",".join(tag_list)
     conn = connect()
+    conflict_ids: List[int] = []
     try:
         cur = conn.execute(
-            "INSERT INTO memories (text, kind, importance, source, domain, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-            (clean, kind, imp, source, "relation", ts),
+            "INSERT INTO memories (text, kind, importance, source, domain, tags, layer, confidence, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (clean, kind, imp, source, "relation", final_tags, eff_layer, confidence, ts),
         )
+        new_id = int(cur.lastrowid)
+        if kind == "preference":
+            rows = conn.execute(
+                "SELECT id, text FROM memories WHERE id != ? AND kind='preference' "
+                "AND merged_into IS NULL AND coalesce(domain, 'relation') != 'system'",
+                (new_id,),
+            ).fetchall()
+            for r in rows:
+                sim = _char_dice(clean, r["text"])
+                if 0.35 <= sim < 0.85:
+                    conn.execute(
+                        "INSERT INTO conflicts (created_at, a_id, b_id, similarity, status, note) "
+                        "VALUES (?, ?, ?, ?, 'open', 'preference_overlap')",
+                        (ts, int(r["id"]), new_id, round(sim, 3)),
+                    )
+                    conflict_ids.append(int(r["id"]))
         conn.commit()
-        return {"ok": True, "domain": "relation", "archived": False, "id": int(cur.lastrowid)}
+        out: Dict[str, object] = {
+            "ok": True,
+            "domain": "relation",
+            "archived": False,
+            "id": new_id,
+            "layer": eff_layer,
+            "confidence": confidence,
+        }
+        if conflict_ids:
+            out["conflicts"] = conflict_ids
+        return out
     finally:
         conn.close()
 

@@ -73,6 +73,94 @@ def classify(text: str, source: str = "") -> str:
     return "system" if (is_system(text) or is_system(source)) else "relation"
 
 
+_ALLOWED_ORDERS = frozenset({"id DESC", "id ASC", "importance DESC", "importance DESC, id"})
+_EXPIRED_REL_RE = re.compile(r"(今晚|今天|明天|明晚|今早|昨晚|明早|这会儿|待会儿|马上)")
+_DURABLE_TIME_RE = re.compile(r"(每天|每周|每月|每年|以后|长期|一直|永远|作罢|已完结|不再提)")
+_DATE_PREFIX_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})")
+
+
+def query_relation_texts(
+    db_path,
+    where_extra: str = "",
+    order_by: str = "id DESC",
+    limit: int = 12,
+    include_date: bool = False,
+    skip_expired_relative_days: int = 0,
+    now_dt=None,
+) -> list:
+    """只读查询非 system 域记忆文本（供检索回退与 thinker 共用）。
+
+    1. 有 domain 列时在 SQL 层直接排除 domain='system'；
+    2. 无论新老库，取回后均再过一遍 classify(text, source) != 'system'；
+    3. include_date=True 时在文本前加 [YYYY-MM-DD] 日期前缀；
+    4. skip_expired_relative_days > 0 时跳过已过期的一次性相对时间承诺。
+    """
+    import sqlite3
+    from datetime import date, datetime
+    limit = int(limit)
+    if limit <= 0:
+        return []
+    order_sql = order_by if order_by in _ALLOWED_ORDERS else "id DESC"
+    p = Path(db_path)
+    if not p.exists():
+        return []
+    skip_days = int(skip_expired_relative_days or 0)
+    if now_dt is None:
+        today_d = datetime.now().date()
+    elif isinstance(now_dt, datetime):
+        today_d = now_dt.date()
+    elif isinstance(now_dt, date):
+        today_d = now_dt
+    else:
+        m_now = _DATE_PREFIX_RE.match(str(now_dt).strip())
+        today_d = date.fromisoformat(m_now.group(1)) if m_now else datetime.now().date()
+
+    conn = sqlite3.connect(p.resolve().as_uri() + "?mode=ro", uri=True)
+    try:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(memories)")}
+        if "text" not in cols:
+            return []
+        conds = []
+        if "merged_into" in cols:
+            conds.append("merged_into IS NULL")
+        if where_extra:
+            conds.append("(" + where_extra + ")")
+        if "domain" in cols:
+            conds.append("(domain IS NULL OR domain<>'system')")
+        sel_source = "source" if "source" in cols else "''"
+        sel_created = "created_at" if "created_at" in cols else "''"
+        sel_kind = "kind" if "kind" in cols else "''"
+        where_sql = (" WHERE " + " AND ".join(conds)) if conds else ""
+        fetch_n = max(limit * 8, 64) if skip_days > 0 else max(limit * 4, 32)
+        rows = conn.execute(
+            f"SELECT text, {sel_source}, {sel_created}, {sel_kind} FROM memories{where_sql} ORDER BY {order_sql} LIMIT ?",
+            (fetch_n,),
+        ).fetchall()
+    finally:
+        conn.close()
+    out = []
+    for text, source, created_at, kind in rows:
+        if text is None:
+            continue
+        if classify(text, source or "") == "system":
+            continue
+        m_day = _DATE_PREFIX_RE.match(str(created_at or "").strip())
+        day_s = m_day.group(1) if m_day else ""
+        if skip_days > 0 and day_s:
+            is_promise = (str(kind or "") == "promise") or ("kind" not in cols)
+            if is_promise and _EXPIRED_REL_RE.search(text) and not _DURABLE_TIME_RE.search(text):
+                try:
+                    age_days = (today_d - date.fromisoformat(day_s)).days
+                    if age_days >= skip_days:
+                        continue
+                except ValueError:
+                    pass
+        out.append(f"[{day_s}] {text}" if (include_date and day_s) else text)
+        if len(out) >= limit:
+            break
+    return out
+
+
 def ensure_column(conn) -> bool:
     """老库补 domain 列。返回是不是这次补的。"""
     try:

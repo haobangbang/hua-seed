@@ -6,16 +6,22 @@
 
 ## 核心卖点：4 道工程护栏
 
-1. **事实核查防吹牛**：`core/factcheck.py` 在出口核对凭据、日期、写盘、开工、提醒与链接；
-   没查过的链接、没成功的写盘、没真正安排上的提醒会追加更正，而不是糊弄过去。
-2. **只降不升的权限闸 + 防 SSRF**：`core/restrict.py` 四档模式（`normal` / `read_only` /
-   `restricted` / `paused`）坏配置默认收紧；`core/netguard.py` 校验协议、DNS、私网、重定向，
-   每跳重验并钉住已校验地址。
-3. **记忆分域防串味**：`core/memdomain.py` + `companion/memory.py` 自动把工程运维日志归档到
-   `system_events.jsonl`，关系记忆不会被代码评审、工单噪声污染；检索默认排除 `system` 域。
-4. **原子写 + 沙箱测试 + 静默体检**：`core/state_io.py` 文件锁/临时文件替换、SQLite WAL；
-   `XH_MEM_SANDBOX=1` 把记忆库重定向到沙箱；`companion/health.py` 一次检查配置、WAL、
-   核心模块、运行模式、预算和任务积压，坏了自己先知道。
+1. **结构化回执 + 事实核查防吹牛**：`core/tool_result.py` 统一产出 `ToolResult` 回执；
+   `core/factcheck.py` 消费结构化 `status` / `effect` / `target_id` / `facts`，在出口完成 9 道核对
+   （凭据、日期、看板、写盘、开工、提醒、链接、外发冲突、阅读章节），并提供今日网页相对时间口误检测
+   `_bad_today_web_time_claims`；`core/schedule_time.py` 为纯函数时间解析器（显式传 `now`，零 I/O）。
+2. **只降不升的权限闸 + 显式出口防 SSRF**：`core/restrict.py` 严格校验配置结构、`deny` 优先于 `normal`、
+   四档模式（`normal` / `read_only` / `restricted` / `paused`）坏配置默认收紧，`apply_edit` 严格锁定提案路径；
+   `core/netguard.py` 支持显式 `egress_mode`（`direct` 请求级数字 IP 连接器 / `proxy` 强制可信代理），
+   拦截 IPv4-mapped 回环、CGNAT、字面量 fake-IP 与非法端口，重定向跨源自动剥离敏感头。
+3. **记忆分域 + 周度再巩固 + 防旧账幻觉**：`core/memdomain.py` 自动分域并支持 `query_relation_texts`
+   带日期前缀与过滤过期相对时间承诺；`companion/memory.py` 支持偏好冲突记录与玩笑/假设降权；
+   `companion/memory_reconsolidate.py`（`app.py reconsolidate`）提供只读预演、零召回冷碎片归档/恢复、
+   链式合并展平与 `span:` 时间跨度；`companion/statuscheck.py` 用通用 2-gram + 只读 SQLite 兜底拦住旧账催促。
+4. **原子写 + Backup API 沙箱 + 静默体检**：`core/state_io.py` 真实校验 SQLite `WAL`/`busy_timeout`
+   PRAGMA 生效状态；`core/memdb.py` 用 Backup API 一致复制结构并逐表验空后再原子发布沙箱库；
+   `companion/surf.py` 支持瞬时 TLS/连接 1 次重试与并发锁配额预占；`companion/proactive.py`
+   发送前重核 `statuscheck` 并持锁更新状态；`companion/health.py` 一键体检全核心模块。
 
 ## 5 分钟启动
 
@@ -76,15 +82,16 @@ python3 app.py surf
 | `app.py proactive` | 按门槛投递一条念头到 notifier | 否 |
 | `app.py surf` | GitHub Trending 轻量冲浪（每日一次） | 是 |
 | `app.py remind --at ... --text ...` / `--list` / `--cancel ID` | 本地提醒任务 | 否 |
+| `app.py reconsolidate [--apply] [--days 30] [--restore ID]` | 周度记忆再巩固（默认只读预演，零 Token） | 否 |
 | `app.py health [--json]` | 通用健康检查 | 否 |
 
 ## 目录
 
 ```text
 app.py                 极简入口
-core/                  配置、模型出口、状态原子写、沙箱、网络校验、权限闸、事实核查、分域
+core/                  配置、模型出口、ToolResult 契约、纯函数时间解析、状态原子写、Backup API 沙箱、显式出口防 SSRF、严格权限闸、9 道事实核查、分域
 core/adapters/         通知适配器（默认 CLI + data/outbox.jsonl，可配 webhook）
-companion/             记忆、思考、主动发言、冲浪、调度、体检与轻量看板等
+companion/             记忆、周度再巩固、通用旧账核对、思考、主动发言、冲浪、调度、体检与轻量看板等
 extras/                可选向量检索扩展（需要额外依赖）
 scripts/privacy_scan.py 发布前密钥/隐私扫描硬门禁
 tests/                 全隔离沙箱单测

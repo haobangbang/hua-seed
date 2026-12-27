@@ -19,13 +19,16 @@
 from __future__ import annotations
 
 import os
-import shutil
 import sqlite3
+import threading
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 REAL = ROOT / "data" / "memory.db"
 SANDBOX = ROOT / "data" / "memory-sandbox.db"
+CLEAR_TABLES = ("memories", "memories_archived", "profile", "conflicts", "recall_stats")
+_RAW_CONNECT = sqlite3.connect
+_ENSURE_THREAD_LOCK = threading.Lock()
 
 
 def on() -> bool:
@@ -40,36 +43,76 @@ def path() -> Path:
     return SANDBOX if on() else REAL
 
 
-def ensure() -> Path:
-    """沙箱库不存在就建一个：**复制真库的表结构（含 FTS 与触发器），再把记忆清空**。
+def _cleanup_sqlite_files(p: Path, *, include_main: bool = True) -> None:
+    suffixes = ("", "-wal", "-shm") if include_main else ("-wal", "-shm")
+    for suffix in suffixes:
+        cand = Path(str(p) + suffix)
+        if cand.exists():
+            try:
+                cand.unlink()
+            except OSError:
+                pass
 
-    2026-11-08 第一版想"照着 sqlite_master 里的 SQL 一条条建"，结果 FTS 的影子表
-    （memories_fts_data 之类）不能手工建，触发器跟着失败——写进去直接报错。
-    改成"整库拷一份再清空数据"，表结构和搜索引擎都跟真库一模一样。
+
+def _backup_and_clear(src_path: Path, dst_tmp: Path) -> None:
+    """用 SQLite Backup API 一致复制主库到临时路径，清空目标表并逐表验空。"""
+    src_uri = src_path.resolve().as_uri() + "?mode=ro"
+    src = _RAW_CONNECT(src_uri, uri=True)
+    dst = None
+    try:
+        dst = _RAW_CONNECT(str(dst_tmp))
+        src.backup(dst)
+        existing = {
+            r[0] for r in dst.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        for t in CLEAR_TABLES:
+            if t in existing:
+                dst.execute(f"DELETE FROM {t}")
+        dst.commit()
+        # 逐表硬校验清表结果：任何残留即报错，绝不发布未清空副本
+        for t in CLEAR_TABLES:
+            if t in existing:
+                cnt = int(dst.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0])
+                if cnt != 0:
+                    raise RuntimeError(f"沙箱清表校验失败：表 {t} 仍有 {cnt} 条残留记录")
+        dst.execute("VACUUM")
+    finally:
+        try:
+            if dst is not None:
+                dst.close()
+        finally:
+            src.close()
+
+
+def ensure() -> Path:
+    """沙箱库不存在就建一个：持锁串行化 + Backup API 复制结构 → 临时路径清空验空 → 原子发布。
+
+    任何复制或清表失败均清理临时文件并显式抛错，绝不发布未清空的真实记忆副本。
     """
     p = path()
     if p.exists() and p.stat().st_size > 0:
         return p
     p.parent.mkdir(parents=True, exist_ok=True)
-    if REAL.exists():
-        shutil.copyfile(REAL, p)
-        c = sqlite3.connect(str(p))
-        try:
-            for t in ("memories", "memories_archived", "profile", "conflicts", "recall_stats"):
-                try:
-                    c.execute("DELETE FROM %s" % t)
-                except Exception:
-                    pass
-            c.commit()
+    from core import state_io as _sio
+    with _ENSURE_THREAD_LOCK:
+        with _sio.file_lock(p):
+            if p.exists() and p.stat().st_size > 0:
+                return p
+            tmp = p.with_name(f".{p.name}.tmp.{os.getpid()}.{threading.get_ident()}")
+            _cleanup_sqlite_files(tmp, include_main=True)
             try:
-                c.execute("VACUUM")
+                if REAL.exists():
+                    _backup_and_clear(REAL, tmp)
+                else:
+                    c = _RAW_CONNECT(str(tmp))
+                    c.close()
+                _cleanup_sqlite_files(p, include_main=False)
+                os.replace(tmp, p)
+                _cleanup_sqlite_files(tmp, include_main=False)
+                return p
             except Exception:
-                pass
-        finally:
-            c.close()
-        return p
-    c = sqlite3.connect(str(p)); c.close()
-    return p
+                _cleanup_sqlite_files(tmp, include_main=True)
+                raise
 
 
 def install() -> Path:

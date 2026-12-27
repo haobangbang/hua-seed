@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""hua-seed（花种） · 说话前事实核查与证据门槛。"""
+"""hua-seed（花种） · 说话前事实核查与证据门槛（支持 ToolResult 结构化回执）。"""
 import os
 import re
 from datetime import datetime
@@ -31,7 +31,7 @@ def _cn2int(s: str) -> int:
 
 
 def _news_claims(ans: str) -> list:
-    """她是不是在报新闻细节（这类最容易编：谁说了什么、谁发了声明、哪家停了转播）。"""
+    """检查是否在不查网的情况下报新闻细节。"""
     a = ans or ""
     hits = [m for m in NEWS_MARKS if m in a]
     if len(hits) >= 2 and len(a) <= 400:
@@ -64,7 +64,7 @@ def _cn_number(s: str) -> int:
 
 
 def _bad_chapter_claims(ans: str, real: int) -> list:
-    """她说"看到第X章"这种进度时，跟真的进度对一下（差 3 章以上算没依据）。"""
+    """回复中声明的「看到第X章」与真实进度对比（差 3 章以上算没依据）。"""
     if real <= 0:
         return []
     out = []
@@ -79,7 +79,7 @@ def _bad_chapter_claims(ans: str, real: int) -> list:
 
 
 def _bad_time_claims(ans: str, now_hour: int) -> list:
-    """她说的时间跟现在差太远 -> 认为没依据。返回对不上的那些说法。"""
+    """回复中提到的具体钟点与当前小时差太远 -> 返回对不上的说法。"""
     bad = []
     for m in re.finditer(r"(?:现在|已经|都|快到|快|马上|眼看)\s*([零一二三四五六七八九十两0-9]{1,2})\s*点", ans):
         h = _cn2int(m.group(1))
@@ -89,6 +89,37 @@ def _bad_time_claims(ans: str, now_hour: int) -> list:
         if min(abs(c - now_hour) for c in cands) > 2:
             bad.append(m.group(0))
     return bad
+
+
+_USER_PAST_RE = re.compile(r"你(?:之前)?(?:那天|昨天|前两天|前几天)")
+_PAST_DAY_SLIP_RE = re.compile(r"(?:我那天|那天|昨天|前两天|前几天|之前那天)")
+_WEB_ANAPHORA_RE = re.compile(
+    r"(?:翻它|看它|点开它|读它|扫到它|翻的时候|看的时候|点开的时候|读的时候|扫到的时候|那页|这页|这个项目|这个仓库|这份\s*README|这篇\s*README|README)",
+    re.I,
+)
+_WEB_FAIL_CTX_RE = re.compile(r"(?:打不开|没打开|连不上|进不去|没看成|没刷出来|加载不出来|没出来)")
+
+
+def _bad_today_web_time_claims(ans: str, today_web_keywords, used_web_this_turn: bool = False) -> list:
+    """检测是否把今天刚看过的网页说成「我那天/昨天/前两天」（窄范围防误伤）。"""
+    if not ans or (not today_web_keywords and not used_web_this_turn):
+        return []
+    kws = [str(k).strip().lower() for k in (today_web_keywords or []) if str(k).strip()]
+    if not (used_web_this_turn or any(k in ans.lower() for k in kws)):
+        return []
+    hits = []
+    for clause in re.split(r"[，,。！？!?；;\n]+", ans):
+        cleaned = _USER_PAST_RE.sub("", clause)
+        m = _PAST_DAY_SLIP_RE.search(cleaned)
+        if not m:
+            continue
+        if _WEB_FAIL_CTX_RE.search(cleaned):
+            continue
+        clow = cleaned.lower()
+        linked = any(k in clow for k in kws) or bool(_WEB_ANAPHORA_RE.search(cleaned))
+        if linked and m.group(0) not in hits:
+            hits.append(m.group(0))
+    return hits
 
 
 _EXEC_TOOLS = (
@@ -140,9 +171,9 @@ def _claims_file_write(text: str, trace) -> bool:
 _REMIND_CLAIM_RE = re.compile(
     r"(?:(?:已经|已|刚|刚刚)?(?:定好了?|排好了?|排上了?|设好了?|约好了?)(?:.{0,14}(?:提醒|闹钟|喊你|叫你))"
     r"|(?:(?:提醒|闹钟).{0,10}(?:已经|已|帮你|给你)?(?:定好|排好|排上|设好|约好))"
-    r"|(?:到点(?:前)?(?:我会|会|就|再)?(?:喊你|叫你|提醒你|发消息(?:喊|叫|提醒)你|发微信(?:喊|叫|提醒)你|通知你))"
+    r"|(?:到点(?:前)?(?:我会|会|就|再)?(?:喊你|叫你|提醒你|发消息(?:喊|叫|提醒)你|通知你))"
     r"|(?:(?:今晚|明早|明天|后天|每天|每周[一二三四五六日天]?|半个?小时以?后|\d{1,3}\s*分钟?以?后|\d{1,2}\s*[:：点]\s*\d{0,2})"
-    r".{0,10}(?:(?:准点|按时|我会|会|就)?(?:喊你一声|叫你一声|准点叫你|准点喊你|提醒你|发消息(?:喊|叫|提醒)你|发微信(?:喊|叫|提醒)你))))"
+    r".{0,10}(?:(?:准点|按时|我会|会|就)?(?:喊你一声|叫你一声|准点叫你|准点喊你|提醒你|发消息(?:喊|叫|提醒)你))))"
 )
 _REMIND_TASK_ONLY_RE = re.compile(r"(?:定好了?|排好了?|排上了?|约好了?).{0,8}任务\s*#?\d+")
 _REMIND_Q_RE = re.compile(r"提醒|喊我|叫我|闹钟")
@@ -150,27 +181,58 @@ _REMIND_COND_RE = re.compile(
     r"(还没定|没有定|没定好|没定上|没定成|没排上|排不了|定不了|没创建|还没创建|看不到提醒|没有提醒工具"
     r"|要不要我|需要我|让我定|如果你要|你让我|已经取消|取消了|之前定过|早就定过|昨天定过|昨晚定过|上次定过)"
 )
-_REMIND_OK_MARKS = ("已定好提醒", "已定好微信提醒", "已修改提醒", "这条提醒已经定过了")
+_REMIND_OK_MARKS = ("已定好提醒", "已修改提醒", "已添加提醒", "这条提醒已经定过了")
+
+
+def _tool_succeeded(t: dict) -> bool:
+    """工具返回是否成功；有 status 时只信 status=ok，旧格式回退文案判断。"""
+    st = t.get("status")
+    if st is not None:
+        return st == "ok"
+    res = str(t.get("result") or "")
+    if any(m in res for m in _UNEXEC_MARKS):
+        return False
+    return not res.startswith(("工具出错了", "跑失败了", "越界了", "（运行模式限制）"))
 
 
 def _has_real_remind(trace) -> bool:
-    """本轮 trace 中是否存在至少一条真正创建/修改成功的 remind 工具调用（list/cancel 不算）。"""
+    """按本轮最后有效状态判定：优先消费 ToolResult 结构化 effect/target_id，旧格式回退文案。"""
+    active = set()
     for t in (trace or []):
-        if not isinstance(t, dict):
+        if not isinstance(t, dict) or str(t.get("name") or "") != "remind":
             continue
-        if str(t.get("name") or "") != "remind":
+        eff = t.get("effect")
+        if eff is not None:
+            if not _tool_succeeded(t):
+                continue
+            tid = str(t.get("target_id")) if t.get("target_id") is not None else "?"
+            if eff in ("scheduled", "updated", "duplicate"):
+                active.add(tid)
+            elif eff == "cancelled":
+                if tid != "?":
+                    active.discard(tid)
+                else:
+                    active.clear()
             continue
         args = t.get("args") if isinstance(t.get("args"), dict) else {}
         act = str(args.get("action") or "add").strip().lower()
         if act in ("list", "cancel"):
+            if act == "cancel" and _tool_succeeded(t):
+                res = str(t.get("result") or "")
+                if "已取消提醒" in res or res.startswith("已取消"):
+                    m = re.search(r"#(\d+)", res)
+                    if m:
+                        active.discard(m.group(1))
+                    else:
+                        active.clear()
             continue
-        st = t.get("status")
-        if st is not None and st != "ok":
+        if not _tool_succeeded(t):
             continue
         res = str(t.get("result") or "")
         if any(m in res for m in _REMIND_OK_MARKS):
-            return True
-    return False
+            m = re.search(r"#(\d+)", res)
+            active.add(m.group(1) if m else "?")
+    return bool(active)
 
 
 def _has_self_schedule_only(trace) -> bool:
@@ -179,7 +241,7 @@ def _has_self_schedule_only(trace) -> bool:
 
 
 def _claims_remind_set(text: str, q: str = "") -> bool:
-    """判断回复是否宣称已定好准点提醒或承诺到点喊用户（排除否定/询问/回忆及普通排读书）。"""
+    """判断回复是否宣称已定好准点提醒或承诺到点喊用户。"""
     if _REMIND_COND_RE.search(text):
         return False
     if _REMIND_CLAIM_RE.search(text):
@@ -189,33 +251,82 @@ def _claims_remind_set(text: str, q: str = "") -> bool:
     return False
 
 
-def _has_real_write(trace) -> bool:
-    """本轮 trace 中是否存在至少一条真正写盘成功的工具（propose_edit 只算提案，不算写盘）。"""
+def _write_target(t: dict) -> str:
+    facts = t.get("facts") if isinstance(t.get("facts"), dict) else {}
+    if facts.get("path"):
+        return str(facts["path"]).strip()
+    res = str(t.get("result") or "")
+    m = re.search(r"已写入\s+([^\s（(]+)", res)
+    if m:
+        return m.group(1).strip("`")
+    args = t.get("args") if isinstance(t.get("args"), dict) else {}
+    return str(args.get("path") or "").strip()
+
+
+def _write_targets(trace):
+    ok_targets, bad_targets = [], []
     for t in (trace or []):
-        if not isinstance(t, dict):
+        if not isinstance(t, dict) or str(t.get("name") or "") not in _WRITE_TOOLS:
             continue
-        if str(t.get("name") or "") not in _WRITE_TOOLS:
-            continue
-        st = t.get("status")
-        if st is not None:
-            if st == "ok":
-                return True
+        target = _write_target(t)
+        eff = t.get("effect")
+        if eff is not None:
+            facts = t.get("facts") if isinstance(t.get("facts"), dict) else {}
+            if _tool_succeeded(t) and eff == "written" and facts.get("verified", True):
+                if target:
+                    ok_targets.append(target)
+            else:
+                bad_targets.append(target)
             continue
         res = str(t.get("result") or "")
-        if any(m in res for m in _UNEXEC_MARKS):
-            continue
-        if res.startswith(("工具出错了", "跑失败了", "越界了")):
-            continue
+        if _tool_succeeded(t) and "读回核对：不一致" not in res:
+            if target:
+                ok_targets.append(target)
+        else:
+            bad_targets.append(target)
+    return ok_targets, bad_targets
+
+
+def _claimed_write_paths(text: str) -> list:
+    pat = re.compile(r"(?<![\w/.-])((?:[\w.\-]+/)*[\w.\-\u4e00-\u9fff]+\.(?:md|txt|py|json|yaml|yml|log|sh|toml|csv|ini))")
+    return list(dict.fromkeys(m.group(1).strip("`") for m in pat.finditer(text or "")))
+
+
+def _same_target(a: str, b: str) -> bool:
+    a, b = a.lstrip("./"), b.lstrip("./")
+    return bool(a and b and (a == b or a.endswith("/" + b) or b.endswith("/" + a)))
+
+
+def _write_claim_ok(text: str, trace) -> bool:
+    """按目标匹配写盘结果：A 成功不能给 B 失败背书。"""
+    ok_targets, bad_targets = _write_targets(trace)
+    claimed = _claimed_write_paths(text)
+    if claimed:
+        for want in claimed:
+            if any(_same_target(want, x) for x in bad_targets):
+                return False
+            if not any(_same_target(want, x) for x in ok_targets):
+                return False
         return True
-    return False
+    if bad_targets:
+        return False
+    return bool(ok_targets)
+
+
+def _has_real_write(trace) -> bool:
+    ok_targets, bad_targets = _write_targets(trace)
+    return bool(ok_targets) and not bad_targets
 
 
 def _has_propose_only(trace) -> bool:
     """本轮是否有 propose_edit 提案生成且没有成功写盘。"""
     for t in (trace or []):
-        if not isinstance(t, dict):
+        if not isinstance(t, dict) or str(t.get("name") or "") != "propose_edit":
             continue
-        if str(t.get("name") or "") != "propose_edit":
+        eff = t.get("effect")
+        if eff is not None:
+            if _tool_succeeded(t) and eff == "proposed":
+                return True
             continue
         st = t.get("status")
         if st is None or st == "ok":
@@ -226,9 +337,13 @@ def _has_propose_only(trace) -> bool:
 def _has_failed_write(trace) -> bool:
     """本轮是否尝试过 apply_edit / write_file 但未成功。"""
     for t in (trace or []):
-        if not isinstance(t, dict):
+        if not isinstance(t, dict) or str(t.get("name") or "") not in _WRITE_TOOLS:
             continue
-        if str(t.get("name") or "") not in _WRITE_TOOLS:
+        eff = t.get("effect")
+        if eff is not None:
+            facts = t.get("facts") if isinstance(t.get("facts"), dict) else {}
+            if not _tool_succeeded(t) or eff != "written" or not facts.get("verified", True):
+                return True
             continue
         st = t.get("status")
         if st is not None and st != "ok":
@@ -242,9 +357,12 @@ def _has_failed_write(trace) -> bool:
 def _has_real_execution(trace) -> bool:
     """本轮 trace 中是否存在至少一条真正执行成功的动手类工具。"""
     for t in (trace or []):
-        if not isinstance(t, dict):
+        if not isinstance(t, dict) or str(t.get("name") or "") not in _EXEC_TOOLS:
             continue
-        if str(t.get("name") or "") not in _EXEC_TOOLS:
+        eff = t.get("effect")
+        if eff is not None:
+            if _tool_succeeded(t) and eff not in ("none", "queued_pending", "noop", "timeout"):
+                return True
             continue
         st = t.get("status")
         if st is not None:
@@ -262,9 +380,68 @@ def _has_real_execution(trace) -> bool:
 
 def _has_pending_queued(trace) -> bool:
     for t in (trace or []):
-        if isinstance(t, dict) and "已经挂了待批" in str(t.get("result") or ""):
+        if not isinstance(t, dict):
+            continue
+        if t.get("effect") == "queued_pending":
+            return True
+        if "已经挂了待批" in str(t.get("result") or ""):
             return True
     return False
+
+
+_SEND_TOOLS = ("send_sticker", "notify_send", "wechat_send")
+_SEND_FAIL_CLAIM_RE = re.compile(
+    r"(?:现在|目前|这会儿|暂时|刚才)?(?:发不出去|发不了|没发出去|没能发出去|发不出)"
+)
+_SEND_FAIL_COND_RE = re.compile(
+    r"(?:不是发不出去|不是发不了|已经发出去了|刚发出去了|发出去了|以前发不出去|之前发不出去|之前发不了|要是发不出去|如果发不出去)"
+)
+
+
+def _sent_tools_conflict(text: str, trace) -> list:
+    """检测外发工具已确认 sent，但回复却声称发不出去的自相矛盾。"""
+    if not text or not _SEND_FAIL_CLAIM_RE.search(text) or _SEND_FAIL_COND_RE.search(text):
+        return []
+    last_state = {}
+    for t in (trace or []):
+        if not isinstance(t, dict):
+            continue
+        name = str(t.get("name") or "")
+        if name not in _SEND_TOOLS:
+            continue
+        eff = t.get("effect")
+        if eff is not None:
+            last_state[name] = eff if _tool_succeeded(t) else "failed"
+        else:
+            res = str(t.get("result") or "")
+            if res.startswith("表情包发出去了：") or "已发送" in res:
+                last_state[name] = "sent"
+            elif "图先排着队" in res or "已排队" in res:
+                last_state[name] = "queued"
+            elif not _tool_succeeded(t) or res.startswith(("发图失败", "没发出去", "发送失败")):
+                last_state[name] = "failed"
+    if any(st in ("failed", "queued") for st in last_state.values()):
+        return []
+    return [name for name, st in last_state.items() if st == "sent"]
+
+
+def _read_book_progress(trace) -> int:
+    """提取本轮 read_book 回执中的真实阅读章号（>0 表示本轮确实翻过书）。"""
+    real = 0
+    for t in (trace or []):
+        if not isinstance(t, dict) or str(t.get("name") or "") != "read_book":
+            continue
+        if not _tool_succeeded(t):
+            continue
+        facts = t.get("facts") if isinstance(t.get("facts"), dict) else {}
+        ch = facts.get("to_chapter") or facts.get("chapter") or 0
+        try:
+            ch_i = int(ch)
+        except Exception:
+            ch_i = 0
+        if ch_i > 0:
+            real = ch_i
+    return real
 
 
 _BV_RE = re.compile(r"\bBV[0-9A-Za-z]{10}\b")
@@ -281,7 +458,7 @@ def _link_claims(text: str) -> list:
     out, seen = [], set()
     for m in _BV_RE.finditer(text or ""):
         raw = m.group(0)
-        key = ("bv", raw.lower())
+        key = ("bv", raw)
         if key not in seen:
             seen.add(key)
             out.append(("BV 号", key[1], raw))
@@ -299,8 +476,8 @@ def _link_claims(text: str) -> list:
     return out
 
 
-def _link_evidence(trace, q="") -> str:
-    """可用来核对链接的本轮证据：用户原话 + 读/搜/冲浪工具的返回（含未截断证据）。"""
+def _link_evidence(trace, q=""):
+    """可用来核对链接的本轮证据：只采信成功工具返回；返回 (BV集合, owner/repo集合)。"""
     parts = [str(q or "")]
     for t in (trace or []):
         if not isinstance(t, dict):
@@ -308,21 +485,35 @@ def _link_evidence(trace, q="") -> str:
         name = str(t.get("name") or "")
         if name and name not in _LINK_EVIDENCE_TOOLS:
             continue
+        if not _tool_succeeded(t):
+            continue
         parts.append(str(t.get("result") or ""))
         parts.append(str(t.get("evidence") or ""))
-    return "\n".join(parts).lower()
+    blob = "\n".join(parts)
+    bvs = set(_BV_RE.findall(blob))
+    ghs = set()
+    for m in _GH_RE.finditer(blob):
+        owner = m.group(1).strip(".,;:!?)]}>").rstrip(".")
+        repo = m.group(2).strip(".,;:!?)]}>").rstrip(".")
+        if repo.lower().endswith(".git"):
+            repo = repo[:-4]
+        if owner and repo:
+            ghs.add(("github.com/%s/%s" % (owner, repo)).lower())
+    return bvs, ghs
 
 
 def _factcheck(ans: str, trace, q: str = "") -> str:
-    """说话前的六道核对（P0.7 第二层 + 假开工 + 假写盘 + 假提醒承诺硬拦截）。
+    """说话前的九道核对（消费 ToolResult 结构化回执）。
 
-    只在她话里出现可核对的六类时补一句「更正：…」，不改她原话：
-      1. 凭据类：说"我看了/我查了/我读了"，但这一轮没有对应工具 -> 补一句没查过；
-      2. 日期类：「还剩 N 天」配着「周X」-> 按今天算一遍，对不上就改正；
-      3. 状态类：看板上没有任何在办的事，她还在说"看板没动/一件没开" -> 说清都做完了；
-      4. 写盘类：说"新建了/写进文件了/已保存/改好了"，但本轮没有成功的真实写盘工具 -> 明确更正尚未落盘；
-      5. 开工类：说"我现在开始提取/正在转/已经开跑"，但本轮没有任何动手工具真正执行成功 -> 明确更正还没跑起来；
-      6. 提醒类：说"定好了任务/到点喊你"，但本轮没有成功创建 remind 任务 -> 明确更正没排上真提醒。
+      1. 凭据类：说"我看了/我查了/我读了"，但本轮没有对应工具；
+      2. 日期类：「还剩 N 天」配着「周X」按今天核算；
+      3. 状态类：看板为空却称没动/没开；
+      4. 写盘类：声称已写盘/保存，但本轮无成功写盘回执；
+      5. 开工类：声称正在提取/开跑，但本轮无成功执行回执；
+      6. 提醒类：声称定好了提醒，但本轮无有效 remind 创建回执；
+      7. 链接类：BV 号 / GitHub 地址必须出现在本轮证据或用户原话中；
+      8. 外发冲突：send_sticker / notify_send / wechat_send 已确认 sent，回复却称发不出去；
+      9. 阅读章节：本轮有 read_book 回执时，章节号必须与真实进度一致。
     开关：XH_FACTCHECK=0 一键关掉。
     """
     if os.environ.get("XH_FACTCHECK") == "0":
@@ -342,7 +533,7 @@ def _factcheck(ans: str, trace, q: str = "") -> str:
         )):
             notes.append("（更正：这一轮我没有真的去看/查，是我凭印象说的。）")
 
-    # 2. 日期类：「还剩 N 天」和「周X」同时出现时，按今天算
+    # 2. 日期类
     m = re.search(r"(还剩|还有)\s*([0-9一两三四五六七八九十]+)\s*天", text)
     w = re.search(r"周([一二三四五六日天])", text)
     if m and w:
@@ -365,7 +556,7 @@ def _factcheck(ans: str, trace, q: str = "") -> str:
         except Exception:
             pass
 
-    # 3. 状态类：看板上没有在办的事，她还在说"没动/没开"
+    # 3. 状态类
     try:
         if re.search(r"(一件没|还没开|没开工|都没动|看板上.{0,6}(空|没))", text):
             from companion import board as _B
@@ -377,10 +568,10 @@ def _factcheck(ans: str, trace, q: str = "") -> str:
     except Exception:
         pass
 
-    # 4. 写盘类（2026-12-22）：声称"新建了/写进去了/已保存/那就写进/改好了"，但本轮没有成功的真实写盘工具
+    # 4. 写盘类
     write_flagged = False
     if _claims_file_write(text, trace):
-        if not _has_real_write(trace):
+        if not _write_claim_ok(text, trace):
             write_flagged = True
             if _has_failed_write(trace):
                 notes.append("（更正：刚才的写盘操作其实没有成功，文件还没真正写入磁盘，请别当成已经保存好了。）")
@@ -389,7 +580,7 @@ def _factcheck(ans: str, trace, q: str = "") -> str:
             else:
                 notes.append("（更正：这一轮其实还没有真正把内容写入文件——目前尚未落盘，需要生成提案并确认写入。）")
 
-    # 5. 开工类（2026-12-20）：声称"我现在开始提取/正在转/已经开跑"，但本轮没有任何动手工具真正执行成功
+    # 5. 开工类
     if not write_flagged and _START_CLAIM_RE.search(text) and not _START_COND_RE.search(text):
         if not _has_real_execution(trace):
             if _has_pending_queued(trace):
@@ -397,23 +588,45 @@ def _factcheck(ans: str, trace, q: str = "") -> str:
             else:
                 notes.append("（更正：刚才其实还没有任何命令或任务真正跑起来——没有执行成功记录，先别等，我把具体步骤挂好等你确认再跑。）")
 
-    # 6. 提醒类（2026-12-22 #260 事故）：声称"定好了提醒/到点喊你"，但本轮没有成功创建 remind
+    # 6. 提醒类
     if _claims_remind_set(text, q):
         if not _has_real_remind(trace):
             if _has_self_schedule_only(trace):
-                notes.append("（更正：刚才只排了后台自约任务，并没有真正创建提醒，到点不会通知你；必须用 remind 工具才算定好准点提醒。）")
+                notes.append("（更正：刚才只排了后台自约任务，并没有真正创建定时提醒，到点不会主动通知你；必须用 remind 工具才算定好准点提醒。）")
             else:
-                notes.append("（更正：这一轮并没有真正创建提醒任务——系统里目前还没为你排上这条准点提醒，请别以为已经定好了。）")
+                notes.append("（更正：这一轮并没有真正创建定时提醒任务——系统里目前还没为你排上这条准点提醒，请别以为已经定好了。）")
 
-    # 7. 链接类（2026-12-22）：BV 号 / GitHub 仓库地址必须在本轮资料或用户原话里真实出现过
+    # 7. 链接类
     claims = _link_claims(text)
     if claims:
-        evidence = _link_evidence(trace, q)
-        bad_links = [shown for _kind, key, shown in claims if key not in evidence]
+        bvs, ghs = _link_evidence(trace, q)
+        bad_links = []
+        for kind, key, shown in claims:
+            if kind in ("bv", "BV 号") and key not in bvs:
+                bad_links.append(shown)
+            elif kind.lower().startswith("github") and key not in ghs:
+                bad_links.append(shown)
         if bad_links:
             notes.append(
                 "（更正：刚才提到的链接（%s）没有在本轮查到的记录或资料里出现过，像是自己编的；"
                 "没存下链接就直说「没存下链接」，别照着猜的地址去找。）" % "、".join(bad_links[:3])
+            )
+
+    # 8. 外发结果冲突
+    sent_conflicts = _sent_tools_conflict(text, trace)
+    if sent_conflicts:
+        if "send_sticker" in sent_conflicts:
+            notes.append("（更正：这一轮其实已经成功把表情包发出去了，并不是没发出去。）")
+        if "notify_send" in sent_conflicts or "wechat_send" in sent_conflicts:
+            notes.append("（更正：这一轮外发消息其实已经成功发出去了，并不是没发出去。）")
+
+    # 9. 阅读章节核对
+    real_ch = _read_book_progress(trace)
+    if real_ch > 0:
+        bad_chs = _bad_chapter_claims(text, real_ch)
+        if bad_chs:
+            notes.append(
+                "（更正：这一轮实际翻到第 %d 章，不是第 %d 章。）" % (real_ch, bad_chs[0][1])
             )
 
     if not notes:

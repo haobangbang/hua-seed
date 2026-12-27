@@ -90,13 +90,48 @@ def locked_update_json(
         return nxt
 
 
-def enable_wal(conn: sqlite3.Connection, timeout_ms: int = 5000) -> sqlite3.Connection:
-    """为 SQLite 连接开启 WAL 模式与忙等待超时，减少多进程锁冲突。"""
+def _is_memory_db(conn: sqlite3.Connection) -> bool:
     try:
-        conn.execute(f"PRAGMA busy_timeout = {int(timeout_ms)}")
-        conn.execute("PRAGMA journal_mode = WAL")
+        rows = conn.execute("PRAGMA database_list").fetchall()
+        for row in rows:
+            if row[1] == "main":
+                return not bool(row[2])
     except Exception:
         pass
+    return False
+
+
+def enable_wal(conn: sqlite3.Connection, timeout_ms: int = 5000, strict: bool = True) -> sqlite3.Connection:
+    """为 SQLite 连接开启 WAL 模式与忙等待超时，并读取校验实际生效值。
+
+    - 磁盘库要求 journal_mode 实际为 'wal'，内存库允许 'memory'；
+    - busy_timeout 要求实际生效值 >= timeout_ms；
+    - strict=True（默认）时任何异常或未生效均明确抛 RuntimeError，不再静默吞错。
+    """
+    want_ms = max(0, int(timeout_ms))
+    try:
+        conn.execute(f"PRAGMA busy_timeout = {want_ms}")
+        actual_ms_row = conn.execute("PRAGMA busy_timeout").fetchone()
+        actual_ms = int(actual_ms_row[0]) if actual_ms_row is not None else -1
+
+        mode_row = conn.execute("PRAGMA journal_mode = WAL").fetchone()
+        actual_mode = str(mode_row[0]).lower() if mode_row is not None else ""
+        if not actual_mode:
+            check_row = conn.execute("PRAGMA journal_mode").fetchone()
+            actual_mode = str(check_row[0]).lower() if check_row is not None else ""
+
+        is_mem = _is_memory_db(conn)
+        ok_mode = (actual_mode == "wal") or (is_mem and actual_mode == "memory")
+        ok_timeout = actual_ms >= want_ms
+        if not (ok_mode and ok_timeout):
+            msg = f"SQLite PRAGMA 未生效：journal_mode={actual_mode!r}, busy_timeout={actual_ms} (期望 >= {want_ms})"
+            if strict:
+                raise RuntimeError(msg)
+    except Exception as e:
+        if strict:
+            if isinstance(e, RuntimeError):
+                raise
+            raise RuntimeError(f"启用 SQLite WAL/busy_timeout 失败：{e}") from e
     return conn
 
 
@@ -105,4 +140,4 @@ def connect_sqlite(path: Union[str, Path], timeout_ms: int = 5000) -> sqlite3.Co
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(p), timeout=max(0.1, int(timeout_ms) / 1000.0))
-    return enable_wal(conn, timeout_ms)
+    return enable_wal(conn, timeout_ms, strict=True)

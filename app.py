@@ -107,6 +107,10 @@ def main(argv=None) -> int:
     p.add_argument("--repeat", default="")
     p.add_argument("--list", action="store_true")
     p.add_argument("--cancel", type=int, default=0)
+    p = sub.add_parser("reconsolidate", help="周度记忆再巩固：默认只读预演，--apply 落盘，--restore 恢复")
+    p.add_argument("--apply", action="store_true")
+    p.add_argument("--days", type=int, default=30)
+    p.add_argument("--restore", type=int, default=0)
     a = ap.parse_args(argv)
 
     if a.cmd == "chat":
@@ -179,6 +183,16 @@ def main(argv=None) -> int:
             return 2
         print("已添加提醒 #%d" % tid)
         return 0
+    if a.cmd == "reconsolidate":
+        from companion import memory_reconsolidate as MR
+        mr_args = []
+        if a.apply:
+            mr_args.append("--apply")
+        if a.days:
+            mr_args.extend(["--days", str(a.days)])
+        if a.restore:
+            mr_args.extend(["--restore", str(a.restore)])
+        return MR.main(mr_args)
     return 2
 
 

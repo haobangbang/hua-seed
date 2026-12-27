@@ -130,12 +130,14 @@ def speak(text: str) -> str:
     if not ok:
         return f"未发出：{detail}"
     today = _now().strftime("%Y-%m-%d")
-    st = _load(STATE, {})
-    count = int(st.get("count", 0)) if st.get("day") == today else 0
-    state_io.atomic_write_json(STATE, {"day": today, "count": count + 1, "last": time.time()})
-    sent = list(_load(SENT, []))
-    sent.append(text)
-    state_io.atomic_write_json(SENT, sent[-200:])
+    with state_io.file_lock(STATE):
+        st = _load(STATE, {})
+        count = int(st.get("count", 0)) if st.get("day") == today else 0
+        state_io.atomic_write_json(STATE, {"day": today, "count": count + 1, "last": time.time()})
+        sent = list(_load(SENT, []))
+        if text not in sent:
+            sent.append(text)
+        state_io.atomic_write_json(SENT, sent[-200:])
     try:
         episodic.record("proactive", "主动发了一条消息：" + text[:60])
     except Exception:
@@ -150,4 +152,14 @@ def tick() -> str:
     cands = pending()
     if not cands:
         return "没有值得说的念头"
-    return speak(str(cands[0]["text"]))
+    from companion import statuscheck
+    for cand in cands:
+        text = str(cand.get("text") or "").strip()
+        if not text:
+            continue
+        hit = statuscheck.contradicted(text)
+        if hit:
+            _log_filtered("stale_claim", cand, hit[:80])
+            continue
+        return speak(text)
+    return "没有值得说的念头"

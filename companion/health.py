@@ -22,8 +22,9 @@ GUARDIAN_DB = DATA / "guardian.db"
 CORE_MODULES = (
     "core.config", "core.models", "core.state_io", "core.memdb", "core.netguard",
     "core.restrict", "core.memdomain", "core.factcheck", "core.usagelog",
-    "companion.memory", "companion.thinker", "companion.proactive",
-    "companion.surf", "companion.guardian",
+    "core.tool_result", "core.schedule_time",
+    "companion.memory", "companion.memory_reconsolidate", "companion.statuscheck",
+    "companion.thinker", "companion.proactive", "companion.surf", "companion.guardian",
 )
 
 

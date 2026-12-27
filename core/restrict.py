@@ -58,13 +58,29 @@ def load() -> dict:
     if not isinstance(d, dict):
         return {"mode": "restricted", "allow": list(SAFE_ALLOW), "deny": [],
                 "_note": "配置不是对象"}
-    mode = str(d.get("mode") or "normal").strip().lower()
-    if mode not in MODES:
+
+    def _invalid(reason):
         return {"mode": "restricted", "allow": list(SAFE_ALLOW), "deny": [],
-                "_note": "未知模式 %r" % mode}
+                "_note": "配置无效（%s），按 restricted 最严处理" % reason}
+
+    raw_mode = d.get("mode")
+    if not isinstance(raw_mode, str) or not raw_mode.strip():
+        return _invalid("缺 mode 或 mode 为空")
+    mode = raw_mode.strip().lower()
+    if mode not in MODES:
+        return _invalid("未知模式 %r" % raw_mode)
+    for field in ("allow", "deny"):
+        if field in d:
+            vals = d.get(field)
+            if not isinstance(vals, list) or any(not isinstance(x, str) for x in vals):
+                return _invalid("%s 必须是字符串列表" % field)
+    if "allow_do" in d:
+        vals = d.get("allow_do")
+        if not isinstance(vals, list) or any(not isinstance(x, str) for x in vals):
+            return _invalid("allow_do 必须是字符串列表")
     d["mode"] = mode
-    d["allow"] = [str(x) for x in (d.get("allow") or [])]
-    d["deny"] = [str(x) for x in (d.get("deny") or [])]
+    d["allow"] = list(d.get("allow") or [])
+    d["deny"] = list(d.get("deny") or [])
     return d
 
 
@@ -93,12 +109,12 @@ def _allow_cn(cfg: dict) -> list:
 def decide(name: str, cfg: dict) -> tuple:
     """纯逻辑，方便测。返回 (放行?, 理由)。"""
     mode = cfg.get("mode", "normal")
-    if mode == "normal":
-        return True, ""
     if mode == "paused":
         return False, "现在所有工具都停着（mode=paused）"
     if name in cfg.get("deny", []):
         return False, "这个工具现在被停着（%s 在黑名单里）" % name
+    if mode == "normal":
+        return True, ""
     if mode == "read_only":
         if name in DESTRUCTIVE:
             return False, "现在只允许看和记，不许动手（%s）" % name
@@ -141,8 +157,8 @@ def _rel(path: str) -> str:
     return p.lstrip("/")
 
 
-def _isolated_ok(rel: str) -> bool:
-    """是不是她自己的目录（含防穿模）。
+def _isolated_ok(rel: str, write: bool = False) -> bool:
+    """是不是允许隔离访问的目录（含归一化防穿模）；写只允许 data/notes。
 
     2026-10-29：第一版只做 startswith，`data/notes/../config.yaml` 直接放行了——
     **前缀匹配必须配合归一化**，否则多一个 .. 就穿出去。这里 resolve 之后比真实目录，
@@ -156,7 +172,8 @@ def _isolated_ok(rel: str) -> bool:
         real = (root / rel).resolve()
     except Exception:
         return False
-    for pre in ("data/notes", "data/books"):
+    roots = ("data/notes",) if write else ("data/notes", "data/books")
+    for pre in roots:
         base = (root / pre).resolve()
         if real == base or str(real).startswith(str(base) + _os.sep):
             return True
@@ -174,10 +191,12 @@ def allows_tool(name: str) -> bool:
         return True
     cfg = load()
     mode = cfg.get("mode") or "normal"
-    if mode == "normal":
-        return True
     if mode == "paused":
         return False
+    if name in (cfg.get("deny") or []):
+        return False
+    if mode == "normal":
+        return True
     allow = set(cfg.get("allow") or [])
     if name in SAFE_ALLOW or name in allow:
         return True
@@ -189,6 +208,8 @@ def allows_tool(name: str) -> bool:
 def guard_call(name: str, args: dict) -> str:
     """在工具名之外，再按参数判一次（S1）。放行返回空串。"""
     cfg = load()
+    if str(name or "") in (cfg.get("deny") or []):
+        return "（运行模式限制）这个工具现在被停着（%s 在黑名单里）" % name
     if cfg.get("mode") == "normal":
         return ""
     # 看菜单不做事：toolbox 不该按动作拦（2026-10-30，她把"工具箱被拒"误读成"整坏了"）
@@ -197,27 +218,30 @@ def guard_call(name: str, args: dict) -> str:
     # 只读自己目录：restricted / read_only 都放行，但**只限这两个前缀**
     if name in _ISOLATED_READ and cfg.get("mode") in ("restricted", "read_only"):
         rel = _rel((args or {}).get("path") or "")
-        if _isolated_ok(rel):
+        if _isolated_ok(rel, write=False):
             return ""
     if name in _ISOLATED_WRITE and cfg.get("mode") == "restricted":
-        # apply_edit 的真参数是 pid，不是 path——目标路径在提案文件里。
-        # 2026-10-30：只传 pid 时这里当成"没给路径"直接拒，把她的正常落盘挡了两次。
+        # apply_edit 的目标只能来自 pid 对应的提案；忽略/拒绝额外 path。
         _a = args or {}
-        _raw_path = _a.get("path") or ""
-        if not _raw_path and name == "apply_edit" and _a.get("pid"):
-            import re as _re
-            # 2026-10-30 审计：pid 是拼进文件路径的，先卡格式再读（../../ 直接拒）
-            if not _re.fullmatch(r"\d{4}-\d{6}-[0-9a-f]{6,}", str(_a["pid"]).strip()):
-                return "（运行模式限制）编号格式不对：%s" % str(_a["pid"])[:40]
-            try:
-                import json as _j
-                _f = ROOT / "data" / "pending" / ("%s.json" % str(_a["pid"])[:80])
-                _d = _j.loads(_f.read_text("utf-8"))
-                _raw_path = str((_d or {}).get("path") or "")
-            except Exception:
-                _raw_path = ""
+        extra_path = _a.get("path") or ""
+        _raw_path = extra_path
+        if name == "apply_edit":
+            _raw_path = ""
+            if _a.get("pid"):
+                import re as _re
+                if not _re.fullmatch(r"\d{4}-\d{6}-[0-9a-f]{6,}", str(_a["pid"]).strip()):
+                    return "（运行模式限制）编号格式不对：%s" % str(_a["pid"])[:40]
+                try:
+                    import json as _j
+                    _f = ROOT / "data" / "pending" / ("%s.json" % str(_a["pid"])[:80])
+                    _d = _j.loads(_f.read_text("utf-8"))
+                    _raw_path = str((_d or {}).get("path") or "")
+                except Exception:
+                    _raw_path = ""
+            if extra_path and _raw_path and _rel(extra_path) != _rel(_raw_path):
+                return "（运行模式限制）apply_edit 不能改目标路径：以提案里记录的路径为准。"
         rel = _rel(_raw_path)
-        if _isolated_ok(rel):
+        if _isolated_ok(rel, write=True):
             return ""
         if not _raw_path:
             if name == "apply_edit" and not str(_a.get("pid") or "").strip():
