@@ -34,7 +34,7 @@ def _chat(message: str) -> int:
             file=sys.stderr,
         )
         return 1
-    from companion import memory, surf
+    from companion import memory, surf, wiki
 
     trace = []
     facts = memory.search(message, limit=6) if message.strip() else []
@@ -44,6 +44,9 @@ def _chat(message: str) -> int:
     if _guard("find_surf"):
         surf_txt = surf.find_surf(keyword=message if len(message) < 80 else "", limit=5)
         trace.append({"name": "find_surf", "result": surf_txt, "status": "ok"})
+    wiki_cue = ""
+    if _guard("wiki"):
+        wiki_cue = wiki.persona_cue(message)
     persona = config.load_persona()
     ident = persona.get("identity") if isinstance(persona, dict) else {}
     intro = (ident or {}).get("self_intro") if isinstance(ident, dict) else ""
@@ -57,6 +60,8 @@ def _chat(message: str) -> int:
         material.append("[Memories]\n" + "\n".join("- " + str(x["text"]) for x in facts))
     if surf_txt and "No matching surf notes" not in surf_txt:
         material.append("[Surf Notes (Verified URLs)]\n" + surf_txt[:2000])
+    if wiki_cue:
+        material.append(wiki_cue.lstrip("\n"))
     if material:
         system += "\n" + "\n\n".join(material)
     try:
@@ -117,6 +122,17 @@ def main(argv=None) -> int:
     p.add_argument("--apply", action="store_true")
     p.add_argument("--days", type=int, default=30)
     p.add_argument("--restore", type=int, default=0)
+    p = sub.add_parser("wiki", help="Bidirectional Obsidian-compatible personal wiki (local)")
+    p.add_argument("--save", default="", help="Page title to save or update")
+    p.add_argument("--content", default="", help="Markdown content for --save")
+    p.add_argument("--tags", default="", help="Comma-separated tags for --save")
+    p.add_argument("--links", default="", help="Comma-separated explicit [[links]] for --save")
+    p.add_argument("--append", action="store_true", help="Append to an existing page instead of overwriting")
+    p.add_argument("--read", default="", help="Read a page by title")
+    p.add_argument("--search", default="", help="Search pages by keyword")
+    p.add_argument("--tag", default="", help="Filter --search by tag")
+    p.add_argument("--list", action="store_true", help="List wiki pages")
+    p.add_argument("--limit", type=int, default=12)
     a = ap.parse_args(argv)
 
     if a.cmd == "chat":
@@ -204,6 +220,49 @@ def main(argv=None) -> int:
         if a.restore:
             mr_args.extend(["--restore", str(a.restore)])
         return MR.main(mr_args)
+    if a.cmd == "wiki":
+        from companion import wiki
+        if not _guard("wiki"):
+            return 1
+        if a.save:
+            out = wiki.save_page(a.save, a.content, tags=a.tags, links=a.links, append=a.append)
+            if not out.get("ok"):
+                print("Wiki save failed: " + str(out.get("error") or ""), file=sys.stderr)
+                return 1
+            print(
+                "Saved wiki page: %s (%s) links=%s backlinked=%s"
+                % (out["title"], out["path"], out["links"], out["backlinked"])
+            )
+            return 0
+        if a.read:
+            out = wiki.read_page(a.read)
+            if not out.get("ok"):
+                print(str(out.get("error") or "Not found"), file=sys.stderr)
+                return 1
+            print("# %s" % out["title"])
+            if out["tags"]:
+                print("Tags: " + ", ".join(out["tags"]))
+            print(out["body"])
+            if out["links"]:
+                print("Links: " + ", ".join(f"[[{x}]]" for x in out["links"]))
+            if out["backlinks"]:
+                print("Backlinks: " + ", ".join(f"[[{x}]]" for x in out["backlinks"]))
+            return 0
+        if a.list:
+            rows = wiki.list_pages(limit=a.limit)
+            if not rows:
+                print("Wiki is empty.")
+                return 0
+            for r in rows:
+                print("- %s [%s] (%s)" % (r["title"], ", ".join(r["tags"]), r["updated"]))
+            return 0
+        rows = wiki.search_wiki(query=a.search, tag=a.tag, limit=a.limit)
+        if not rows:
+            print("No matching wiki pages.")
+            return 0
+        for r in rows:
+            print("- %s: %s" % (r["title"], r["snippet"]))
+        return 0
     return 2
 
 
